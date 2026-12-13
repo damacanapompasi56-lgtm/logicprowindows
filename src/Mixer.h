@@ -2,6 +2,7 @@
 #include "Inserts.h"
 #include "Project.h"
 #include "Timeline.h"
+#include "Look.h"
 
 inline void addBusItems (juce::PopupMenu& menu, Engine& engine, Channel& channel, Channel* current,
                          std::function<void (Channel*)> pick)
@@ -19,6 +20,7 @@ public:
         : engine (e), channel (c), send (c.sends[i]), changed (std::move (onChange)), doc (d)
     {
         setSliderStyle (juce::Slider::LinearBar);
+        getProperties().set ("fill", true); // the look draws the send level as a bar
         setTextBoxIsEditable (false);
         setScrollWheelEnabled (false);
         textFromValueFunction = [this] (double v)
@@ -36,6 +38,12 @@ public:
             doc.touch();
             if (send.target != nullptr)
                 send.gain = juce::Decibels::decibelsToGain ((float) getValue(), -60.0f);
+        };
+        onDragStart = [this] { startGain = send.gain; };
+        onDragEnd = [this] // one undo step per drag or double-click
+        {
+            const float a = startGain, b = send.gain;
+            if (a != b) doc.push ([g = &send.gain, a] { *g = a; }, [g = &send.gain, b] { *g = b; });
         };
     }
 
@@ -56,15 +64,15 @@ private:
         juce::PopupMenu menu;
         if (send.target != nullptr)
         {
-            menu.addItem ("Pre Fader", true, send.pre, [this] { send.pre = true; changed(); });
-            menu.addItem ("Post Fader", true, ! send.pre, [this] { send.pre = false; changed(); });
-            menu.addItem ("No Send", [this] { engine.route (send.target, nullptr); changed(); });
+            menu.addItem ("Pre Fader", true, send.pre, [this] { doc.flag (send.pre, true); changed(); });
+            menu.addItem ("Post Fader", true, ! send.pre, [this] { doc.flag (send.pre, false); changed(); });
+            menu.addItem ("No Send", [this] { doc.route (engine, send.target, nullptr); changed(); });
             menu.addSeparator();
         }
         addBusItems (menu, engine, channel, send.target, [this] (Channel* bus)
         {
             if (send.target == nullptr) send.gain = juce::Decibels::decibelsToGain (-12.0f);
-            engine.route (send.target, bus);
+            doc.route (engine, send.target, bus);
             changed();
         });
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this));
@@ -75,20 +83,58 @@ private:
     Send& send;
     std::function<void()> changed;
     Doc& doc;
+    float startGain = 0.0f;
 };
 
 class Strip : public juce::Component, public juce::FileDragAndDropTarget
 {
 public:
-    std::function<void()> onClearSolo, onChanged, onDelete;
+    std::function<void()> onClearSolo, onChanged, onDelete, onGroupMoved;
+    int number = 0; // shown above the name bar; 0 = none
 
-    Strip (Channel& c, Engine& e, PluginLibrary& library, Doc& d)
-        : channel (c), engine (e), master (&c == &e.master), track (! master && ! c.isBus), doc (d)
+    static constexpr int slotH = 13;
+
+    struct Rows
+    {
+        juce::Rectangle<int> setting, eq, input, fx, sends, output, group, automation, icon, pan, db, fader, ms, number, name;
+    };
+
+    // top to bottom as in Logic; the fader takes what is left. the label column on the left uses the same rows
+    static Rows layoutRows (int w, int h)
+    {
+        auto r = juce::Rectangle<int> (0, 0, w, h).reduced (3, 4);
+        auto take = [&r] (int height, int gap) { auto a = r.removeFromTop (height); r.removeFromTop (gap); return a; };
+
+        Rows s;
+        s.setting    = take (15, 2);
+        s.eq         = take (34, 3);
+        s.input      = take (15, 3);
+        s.fx         = take (Channel::numInserts * slotH, 3);
+        s.sends      = take (Channel::numSends * slotH, 3);
+        s.output     = take (15, 2);
+        s.group      = take (15, 2);
+        s.automation = take (15, 4);
+        s.icon       = take (22, 2);
+        s.pan        = take (30, 2);
+        s.db         = take (16, 3);
+        s.name = r.removeFromBottom (18);
+        r.removeFromBottom (2);
+        s.number = r.removeFromBottom (12);
+        s.ms = r.removeFromBottom (17);
+        r.removeFromBottom (3);
+        s.fader = r;
+        return s;
+    }
+
+    Strip (Channel& c, Engine& e, PluginLibrary& lib, Doc& d)
+        : channel (c), engine (e), library (lib), master (&c == &e.master), track (! master && ! c.isBus), doc (d)
     {
         title.setText (c.name, juce::dontSendNotification);
         title.setJustificationType (juce::Justification::centred);
         title.setEditable (false, ! master); // double-click renames
-        title.setColour (juce::Label::backgroundColourId, c.colour.withAlpha (0.3f));
+        title.setFont (juce::Font (juce::FontOptions (10.0f, juce::Font::bold)));
+        title.setColour (juce::Label::backgroundColourId, c.colour.darker (0.25f));
+        title.setColour (juce::Label::textColourId, juce::Colours::white);
         title.addMouseListener (this, false);
         title.onTextChange = [this]
         {
@@ -118,11 +164,12 @@ public:
 
         mono.setClickingTogglesState (true);
         mono.setToggleState (c.mono, juce::dontSendNotification);
-        mono.setButtonText (c.mono ? "Mono" : "Stereo");
+        mono.setButtonText (monoText (c.mono));
+        mono.setTooltip ("Mono / Stereo");
         mono.onClick = [this]
         {
             flag (channel.mono, mono.getToggleState());
-            mono.setButtonText (channel.mono ? "Mono" : "Stereo");
+            mono.setButtonText (monoText (channel.mono));
         };
         invert.setButtonText (juce::String::fromUTF8 ("\xc3\x98"));
         invert.setTooltip ("Phase invert");
@@ -131,7 +178,8 @@ public:
         invert.setColour (juce::TextButton::buttonOnColourId, theme::accent);
         invert.onClick = [this] { flag (channel.invert, invert.getToggleState()); };
 
-        pan.setSliderStyle (juce::Slider::LinearHorizontal);
+        pan.setSliderStyle (juce::Slider::RotaryVerticalDrag);
+        pan.setRotaryParameters (juce::MathConstants<float>::pi * 1.25f, juce::MathConstants<float>::pi * 2.75f, true);
         pan.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
         pan.setRange (-1.0, 1.0, 0.01);
         pan.setValue (c.pan, juce::dontSendNotification);
@@ -140,20 +188,45 @@ public:
         pan.onValueChange = [this] { channel.pan = (float) pan.getValue(); };
         trackUndo (pan, [ch = &c] (double v) { ch->pan = (float) v; }, &c.touchPan);
 
+        showGroup();
+        group.setTooltip ("Fader group");
+        group.onClick = [this] { showGroupMenu(); };
+
         fader.setSliderStyle (juce::Slider::LinearVertical);
-        fader.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 70, 20);
+        fader.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
         fader.setRange (-60.0, 6.0, 0.1);
         fader.setSkewFactorFromMidPoint (-12.0);
         fader.setValue (juce::Decibels::gainToDecibels (c.gain.load(), -60.0f), juce::dontSendNotification);
         fader.setDoubleClickReturnValue (true, 0.0);
-        fader.setTextValueSuffix (" dB");
         fader.setTitle (c.name + " level");
         fader.onValueChange = [this]
         {
-            channel.gain = juce::Decibels::decibelsToGain ((float) fader.getValue(), -60.0f);
+            if (! dragging) startGesture(); // typed value
+            const double value = fader.getValue(), delta = value - gesture.front().second;
+            for (auto& [ch, db] : gesture) // the others keep their offsets; a silent one stays silent
+            {
+                const double next = ch == &channel ? value : db <= -59.95 ? db : juce::jlimit (-60.0, 6.0, db + delta);
+                ch->gain = juce::Decibels::decibelsToGain ((float) next, -60.0f);
+            }
+            updateDb();
+            if (gesture.size() > 1) onGroupMoved();
+            if (! dragging) pushLevels();
         };
-        trackUndo (fader, [ch = &c] (double db) { ch->gain = juce::Decibels::decibelsToGain ((float) db, -60.0f); },
-                   &c.touchGain);
+        fader.onDragStart = [this] { startGesture(); dragging = true; channel.touchGain = true; };
+        fader.onDragEnd = [this] { dragging = false; channel.touchGain = false; pushLevels(); };
+
+        dbBox.setEditable (true, false); // click to type a level
+        dbBox.setJustificationType (juce::Justification::centred);
+        dbBox.setFont (juce::Font (juce::FontOptions (10.0f)));
+        dbBox.setColour (juce::Label::backgroundColourId, juce::Colour (0xff11151a));
+        dbBox.setColour (juce::Label::outlineColourId, juce::Colour (0xff0d1014));
+        dbBox.setColour (juce::Label::textColourId, juce::Colours::white);
+        dbBox.onTextChange = [this]
+        {
+            const auto text = dbBox.getText();
+            fader.setValue (text.containsIgnoreCase ("inf") ? -60.0 : text.getDoubleValue(), juce::sendNotificationSync);
+            updateDb();
+        };
 
         mute.setClickingTogglesState (true);
         solo.setClickingTogglesState (true);
@@ -161,6 +234,8 @@ public:
         solo.setToggleState (c.solo, juce::dontSendNotification);
         mute.setColour (juce::TextButton::buttonOnColourId, theme::mute);
         solo.setColour (juce::TextButton::buttonOnColourId, theme::solo);
+        for (auto* b : { &mute, &solo })
+            b->setColour (juce::TextButton::textColourOnId, juce::Colour (0xff1c1c1c));
         arm.setClickingTogglesState (true);
         arm.setToggleState (c.armed, juce::dontSendNotification);
         arm.setColour (juce::TextButton::buttonOnColourId, theme::rec);
@@ -173,16 +248,24 @@ public:
             else flag (channel.solo, solo.getToggleState());
         };
 
-        for (auto* comp : std::initializer_list<juce::Component*> { &title, &input, &output, &pan, &mute, &fader })
+        for (auto* comp : std::initializer_list<juce::Component*> { &title, &input, &output, &pan, &mute, &fader, &dbBox })
             addAndMakeVisible (comp);
         input.setVisible (! master);
         if (! master)
-            for (auto* comp : std::initializer_list<juce::Component*> { &autoBtn, &solo, &mono, &invert })
+            for (auto* comp : std::initializer_list<juce::Component*> { &autoBtn, &solo, &mono, &invert, &group })
                 addAndMakeVisible (comp);
         if (track) addAndMakeVisible (arm);
-        for (auto* b : std::initializer_list<juce::Button*> { &input, &output, &autoBtn, &arm, &mute, &solo, &mono, &invert })
+        for (auto* b : std::initializer_list<juce::Button*> { &input, &output, &autoBtn, &arm, &mute, &solo, &mono, &invert, &group })
             b->setWantsKeyboardFocus (false); // so Space and the other shortcuts stay with the window
         showAuto();
+        updateDb();
+    }
+
+    void syncFader() // another strip of the group moved this channel
+    {
+        if (fader.isMouseButtonDown()) return;
+        fader.setValue (dbOf (channel), juce::dontSendNotification);
+        updateDb();
     }
 
     void clearSolo()
@@ -191,12 +274,13 @@ public:
         channel.solo = false;
     }
 
-    void tick() // 30 Hz: instant attack, 30 dB/s fall, latched clip light
+    void tick() // 30 Hz: instant attack, 30 dB/s fall, peak hold 1.5 s, latched clip light
     {
         if (channel.autoMode != autoOff) // the engine moves the controls; a held control is the person's
         {
             if (! fader.isMouseButtonDown())
                 fader.setValue (juce::Decibels::gainToDecibels (channel.gain.load(), -60.0f), juce::dontSendNotification);
+            updateDb();
             if (! pan.isMouseButtonDown())
                 pan.setValue (channel.pan, juce::dontSendNotification);
         }
@@ -206,8 +290,14 @@ public:
             const float db = juce::Decibels::gainToDecibels (channel.peak[s].exchange (0.0f), -60.0f);
             level[s] = juce::jmax (db, level[s] - 1.0f);
             clipped = clipped || db > 0.0f;
+            peakMax = juce::jmax (peakMax, db);
+            if (level[s] >= hold[s]) { hold[s] = level[s]; age[s] = 0; }
+            else if (++age[s] > 45) hold[s] = juce::jmax (level[s], hold[s] - 1.0f);
         }
-        repaint (meter);
+        repaint (meter.expanded (0, 6));
+        repaint (peakBox);
+        repaint (rows.eq); // the curve follows the EQ window
+        for (auto* s : slots) s->repaint(); // bypass can be switched in a plug-in window
     }
 
     bool isInterestedInFileDrag (const juce::StringArray& files) override
@@ -230,96 +320,267 @@ public:
     {
         if (e.mods.isPopupMenu() && ! master)
             showChannelMenu();
-        else if (e.eventComponent == this && meter.contains (e.getPosition()))
+        else if (e.eventComponent == this && rows.eq.contains (e.getPosition()))
+            openEq();
+        else if (e.eventComponent == this && (meter.contains (e.getPosition()) || peakBox.contains (e.getPosition())))
+        {
             clipped = false;
+            peakMax = -60.0f;
+            repaint();
+        }
     }
 
     void paint (juce::Graphics& g) override
     {
-        g.setColour (theme::panel);
-        g.fillRoundedRectangle (getLocalBounds().toFloat(), 8.0f);
-        g.setColour (channel.colour);
-        g.fillRoundedRectangle (8.0f, 4.0f, (float) getWidth() - 16.0f, 3.0f, 1.5f);
+        const auto b = getLocalBounds();
+        g.setGradientFill (juce::ColourGradient (theme::panel.brighter (0.06f), 0.0f, 0.0f,
+                                                 theme::bg, 0.0f, (float) b.getHeight(), false));
+        g.fillRect (b);
+        g.setColour (juce::Colours::white.withAlpha (0.05f));
+        g.fillRect (0, 0, 1, b.getHeight());              // light left edge
+        g.setColour (juce::Colour (0xff0d1014));
+        g.fillRect (b.getRight() - 1, 0, 1, b.getHeight()); // divider between strips
+        if (master) g.fillRect (0, 0, 2, b.getHeight());
 
-        g.setColour (theme::dim);
-        g.setFont (juce::Font (juce::FontOptions (11.0f)));
-        g.drawText ("INSERTS", insertsLabel, juce::Justification::centred);
-        if (! master)
-            g.drawText ("SENDS", sendsLabel, juce::Justification::centred);
-
-        g.setColour (theme::bg);
-        g.fillRect (meter);
-
-        auto y = [this] (float db)
+        // parts that have no function yet are drawn only, as in the reference
         {
-            const auto p = fader.valueToProportionOfLength (juce::jlimit (-60.0f, 6.0f, db));
-            return meter.getBottom() - juce::roundToInt (p * meter.getHeight());
+            const auto f = rows.setting.toFloat();
+            g.setColour (theme::slot);
+            g.fillRoundedRectangle (f, 5.0f);
+            g.setColour (juce::Colour (0xff0d1014));
+            g.drawRoundedRectangle (f.reduced (0.5f), 5.0f, 1.0f);
+            g.setColour (theme::dim);
+            g.setFont (juce::Font (juce::FontOptions (9.0f)));
+            g.drawText ("Setting", rows.setting, juce::Justification::centred);
+
+            const auto eq = rows.eq.toFloat();
+            g.setColour (juce::Colour (0xff11151a));
+            g.fillRoundedRectangle (eq, 4.0f);
+            g.setColour (juce::Colour (0xff0d1014));
+            g.drawRoundedRectangle (eq.reduced (0.5f), 4.0f, 1.0f);
+            if (auto* insert = eqInsert())
+            {
+                g.setColour (insert->bypass ? theme::dim : juce::Colour (0xff4fa8d8));
+                g.strokePath (static_cast<ChannelEq*> (insert->plugin.get())->curve (eq.reduced (3.0f)),
+                              juce::PathStrokeType (1.2f));
+            }
+            else
+            {
+                g.setColour (theme::accent.withAlpha (0.8f));
+                g.fillRect (eq.getX() + 3.0f, eq.getCentreY(), eq.getWidth() - 6.0f, 1.0f);
+            }
+        }
+
+        const auto icon = (master ? rows.icon : rows.icon.withTrimmedRight (24)).toFloat().withSizeKeepingCentre (18.0f, 18.0f);
+        g.setGradientFill (juce::ColourGradient (channel.colour.brighter (0.3f), 0.0f, icon.getY(),
+                                                 channel.colour.darker (0.5f), 0.0f, icon.getBottom(), false));
+        g.fillEllipse (icon);
+        g.setColour (juce::Colour (0xff111111));
+        g.drawEllipse (icon, 1.0f);
+
+        if (number > 0)
+        {
+            g.setColour (theme::dim);
+            g.setFont (juce::Font (juce::FontOptions (9.0f)));
+            g.drawText (juce::String (number), rows.number, juce::Justification::centred);
+        }
+
+        // highest level so far; click it (or the meter) to reset
+        const auto pb = peakBox.toFloat();
+        g.setColour (juce::Colour (0xff11151a));
+        g.fillRoundedRectangle (pb, 4.0f);
+        g.setColour (juce::Colour (0xff0d1014));
+        g.drawRoundedRectangle (pb.reduced (0.5f), 4.0f, 1.0f);
+        const bool silent = peakMax <= -59.5f;
+        g.setColour (clipped || peakMax > 0.0f ? theme::rec
+                                               : silent ? theme::dim : juce::Colour (0xff45d6c4));
+        g.setFont (juce::Font (juce::FontOptions (10.0f)));
+        g.drawText (silent ? juce::String ("-inf") : juce::String (peakMax, 1), peakBox, juce::Justification::centred);
+
+        // dB scale and the segmented meter, both on the fader's own scale
+        auto yOf = [this] (float db)
+        {
+            return fader.getY() + juce::roundToInt (fader.getPositionOfValue (juce::jlimit (-60.0f, 6.0f, db)));
+        };
+        const int top = yOf (6.0f), bottom = yOf (-60.0f);
+        if (bottom - top < 12) return;
+
+        static const std::pair<float, const char*> ticks[] {
+            { 6.0f, "6" }, { 3.0f, "3" }, { 0.0f, "0" }, { -3.0f, "3" }, { -6.0f, "6" }, { -10.0f, "10" },
+            { -15.0f, "15" }, { -20.0f, "20" }, { -30.0f, "30" }, { -40.0f, "40" }, { -60.0f, "60" } };
+        g.setFont (juce::Font (juce::FontOptions (7.5f)));
+        for (auto& [db, text] : ticks)
+        {
+            const int ty = yOf (db);
+            g.setColour (db == 0.0f ? juce::Colour (0xffd2d2d2) : juce::Colour (0xff8a8a8a));
+            g.drawText (text, scale.getX(), ty - 5, scale.getWidth() - 4, 10, juce::Justification::centredRight);
+            g.fillRect (scale.getRight() - 2, ty, 2, 1);
+        }
+
+        auto colourAt = [] (float db)
+        {
+            return db <= -12.0f ? juce::Colour (0xff2fc4b2) : db <= -3.0f ? theme::accent : theme::rec;
         };
 
         for (int s = 0; s < 2; ++s)
         {
-            const int x = meter.getX() + 1 + s * 7;
-            auto band = [&] (float from, float to, juce::Colour colour)
+            const int x = meter.getX() + s * 6;
+            g.setColour (juce::Colour (0xff0d1014));
+            g.fillRect (x, top, 5, bottom - top);
+
+            for (int yy = bottom - 2; yy >= top; yy -= 3) // 2 px segments with 1 px between
             {
-                if (level[s] <= from) return;
-                g.setColour (colour);
-                g.fillRect (juce::Rectangle<int>::leftTopRightBottom (x, y (juce::jmin (level[s], to)), x + 5, y (from)));
-            };
-            band (-60.0f, -12.0f, juce::Colours::limegreen);
-            band (-12.0f,  -3.0f, juce::Colours::yellow);
-            band ( -3.0f,   6.0f, juce::Colours::orangered);
+                const float db = (float) fader.proportionOfLengthToValue ((float) (bottom - yy - 1) / (float) (bottom - top));
+                if (db > level[s]) break;
+                g.setColour (colourAt (db));
+                g.fillRect (x, yy, 5, 2);
+            }
+
+            if (hold[s] > -59.0f)
+            {
+                g.setColour (colourAt (hold[s]));
+                g.fillRect (x, yOf (hold[s]) - 1, 5, 2);
+            }
         }
 
         if (clipped)
         {
-            g.setColour (juce::Colours::red);
-            g.fillRect (meter.withHeight (5));
+            g.setColour (juce::Colour (0xffe5534b));
+            g.fillRect (meter.getX(), top - 5, 11, 3);
         }
     }
 
     void resized() override
     {
-        auto r = getLocalBounds().reduced (6);
-        title.setBounds (r.removeFromTop (30).withTrimmedTop (4));
+        rows = layoutRows (getWidth(), getHeight());
+        title.setBounds (rows.name);
 
-        auto row = [&r] { return r.removeFromTop (20).reduced (0, 1); };
-        input.setBounds (row());
-        output.setBounds (row());
-        autoBtn.setBounds (row()); // the master keeps the space so faders line up
-        insertsLabel = r.removeFromTop (16);
-        for (auto* v : slots) v->setBounds (row());
-        sendsLabel = r.removeFromTop (16);
-        for (int i = 0; i < Channel::numSends; ++i)
-        {
-            const auto area = row(); // the master keeps the space so faders line up
-            if (i < sends.size()) sends[i]->setBounds (area);
-        }
+        auto in = rows.input;
+        if (! master) mono.setBounds (in.removeFromLeft (17).withTrimmedRight (1));
+        input.setBounds (in);
+        output.setBounds (rows.output);
+        group.setBounds (rows.group);
+        autoBtn.setBounds (rows.automation); // the master keeps the space so faders line up
 
-        auto format = row();
-        invert.setBounds (format.removeFromRight (24));
-        mono.setBounds (format.withTrimmedRight (2));
+        auto ic = rows.icon;
+        invert.setBounds (ic.removeFromRight (24).withSizeKeepingCentre (22, 16));
 
-        pan.setBounds (r.removeFromTop (28));
-        auto ms = r.removeFromTop (26).reduced (0, 2);
+        for (int i = 0; i < slots.size(); ++i)
+            slots[i]->setBounds (rows.fx.getX(), rows.fx.getY() + i * slotH, rows.fx.getWidth(), slotH - 1);
+        for (int i = 0; i < sends.size(); ++i)
+            sends[i]->setBounds (rows.sends.getX(), rows.sends.getY() + i * slotH, rows.sends.getWidth(), slotH - 1);
+
+        pan.setBounds (rows.pan.withSizeKeepingCentre (30, 30));
+
+        auto d = rows.db;
+        dbBox.setBounds (d.removeFromLeft (d.getWidth() / 2 - 1));
+        peakBox = d.withTrimmedLeft (2);
+
+        auto ms = rows.ms;
         if (track)
         {
             const int third = ms.getWidth() / 3;
-            arm.setBounds (ms.removeFromLeft (third).reduced (2, 0));
-            mute.setBounds (ms.removeFromLeft (third).reduced (2, 0));
-            solo.setBounds (ms.reduced (2, 0));
+            mute.setBounds (ms.removeFromLeft (third).reduced (1, 0));
+            solo.setBounds (ms.removeFromLeft (third).reduced (1, 0));
+            arm.setBounds (ms.reduced (1, 0));
         }
         else
         {
-            mute.setBounds (master ? ms : ms.removeFromLeft (ms.getWidth() / 2).reduced (2, 0));
-            solo.setBounds (ms.reduced (2, 0));
+            mute.setBounds (master ? ms : ms.removeFromLeft (ms.getWidth() / 2).reduced (1, 0));
+            solo.setBounds (ms.reduced (1, 0));
         }
 
-        r.removeFromTop (4);
-        meter = r.removeFromLeft (14).withTrimmedBottom (22);
-        fader.setBounds (r);
+        auto z = rows.fader;
+        scale = z.removeFromLeft (20);
+        fader.setBounds (z.removeFromLeft (32));
+        const int top = fader.getY() + juce::roundToInt (fader.getPositionOfValue (6.0));
+        const int bottom = fader.getY() + juce::roundToInt (fader.getPositionOfValue (-60.0));
+        meter = juce::Rectangle<int>::leftTopRightBottom (fader.getRight() + 6, top, fader.getRight() + 17, bottom);
     }
 
 private:
+    static double dbOf (const Channel& c) { return juce::Decibels::gainToDecibels (c.gain.load(), -60.0f); }
+
+    Insert* eqInsert() const // the first Channel EQ of this channel, or nullptr
+    {
+        for (auto& slot : channel.inserts)
+            if (slot != nullptr && dynamic_cast<ChannelEq*> (slot->plugin.get()) != nullptr)
+                return slot.get();
+        return nullptr;
+    }
+
+    // as in Logic: opens the channel's EQ, first putting one in the first free slot if there is none
+    void openEq()
+    {
+        if (eqInsert() == nullptr)
+        {
+            int free = 0;
+            while (free < Channel::numInserts && channel.inserts[free] != nullptr) ++free;
+
+            juce::String error ("No free insert slot");
+            auto made = free < Channel::numInserts
+                            ? engine.makeInsert (library.format, ChannelEq::describe(), error) : nullptr;
+            if (made == nullptr)
+            {
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Channel EQ", error);
+                return;
+            }
+            doc.replaceInsert (engine, channel, free, std::move (made));
+            repaint();
+        }
+        openPluginWindow (*eqInsert(), doc, channel.name);
+    }
+
+    // this channel first, then the rest of its group, with the levels they start from
+    void startGesture()
+    {
+        gesture = { { &channel, dbOf (channel) } };
+        if (channel.group == 0) return;
+        for (auto* list : { &engine.tracks, &engine.buses })
+            for (auto& c : *list)
+                if (c.get() != &channel && c->group == channel.group)
+                    gesture.emplace_back (c.get(), dbOf (*c));
+    }
+
+    // one undo step for every level the gesture changed
+    void pushLevels()
+    {
+        std::vector<std::tuple<Channel*, float, float>> moved;
+        for (auto& [ch, db] : gesture)
+        {
+            const float before = juce::Decibels::decibelsToGain ((float) db, -60.0f), after = ch->gain;
+            if (std::abs (before - after) > 1.0e-6f) moved.emplace_back (ch, before, after);
+        }
+        if (moved.empty()) return;
+        auto set = [moved] (bool redo) { for (auto& [ch, a, b] : moved) ch->gain = redo ? b : a; };
+        doc.push ([set] { set (false); }, [set] { set (true); });
+    }
+
+    void showGroup()
+    {
+        group.setButtonText (channel.group == 0 ? juce::String() : "Group " + juce::String (channel.group));
+    }
+
+    void showGroupMenu()
+    {
+        juce::PopupMenu menu;
+        for (int i = 0; i <= 8; ++i)
+            menu.addItem (i == 0 ? juce::String ("No Group") : "Group " + juce::String (i), true, channel.group == i,
+                          [this, i] { channel.group = i; showGroup(); doc.touch(); });
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (group));
+    }
+
+    static juce::String monoText (bool mono)
+    {
+        return juce::String::fromUTF8 (mono ? "\xe2\x97\x8b" : "\xe2\x88\x9e"); // circle = mono, infinity = stereo
+    }
+
+    void updateDb()
+    {
+        const double v = fader.getValue();
+        dbBox.setText (v <= -59.95 ? juce::String ("-inf") : juce::String (v, 1), juce::dontSendNotification);
+    }
+
     // the change is already made; this records it for undo (the strip is rebuilt after an undo)
     void flag (std::atomic<bool>& f, bool after) { doc.flag (f, after); }
 
@@ -347,9 +608,9 @@ private:
         if (master) return;
         juce::PopupMenu menu;
         menu.addItem ("Master", true, channel.output == nullptr,
-                      [this] { engine.route (channel.output, nullptr); onChanged(); });
+                      [this] { doc.route (engine, channel.output, nullptr); onChanged(); });
         addBusItems (menu, engine, channel, channel.output,
-                     [this] (Channel* bus) { engine.route (channel.output, bus); onChanged(); });
+                     [this] (Channel* bus) { doc.route (engine, channel.output, bus); onChanged(); });
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (output));
     }
 
@@ -406,15 +667,21 @@ private:
 
     Channel& channel;
     Engine& engine;
+    PluginLibrary& library;
     const bool master, track;
     Doc& doc;
     juce::Label title;
-    juce::TextButton input, output, mono, invert, mute { "M" }, solo { "S" }, arm { "R" }, autoBtn { "Off" };
+    juce::TextButton input, output, mono, invert, mute { "M" }, solo { "S" }, arm { "R" }, autoBtn { "Off" }, group;
+    std::vector<std::pair<Channel*, double>> gesture;
+    bool dragging = false;
     juce::OwnedArray<SlotView> slots;
     juce::OwnedArray<SendView> sends;
     juce::Slider pan, fader;
-    juce::Rectangle<int> insertsLabel, sendsLabel, meter;
-    float level[2] { -60.0f, -60.0f };
+    juce::Label dbBox;
+    Rows rows;
+    juce::Rectangle<int> scale, peakBox, meter;
+    float level[2] { -60.0f, -60.0f }, hold[2] { -60.0f, -60.0f }, peakMax = -60.0f;
+    int age[2] { 0, 0 };
     bool clipped = false;
 };
 
@@ -442,7 +709,7 @@ struct Bounce : juce::ThreadWithProgressWindow
         }
         stream.release(); // the writer owns it now
 
-        const auto total = (juce::int64) std::ceil ((engine.lengthSeconds() + tail) * rate);
+        const auto total = (juce::int64) std::ceil (juce::jmax (engine.lengthSeconds() + tail, engine.fxEndSeconds()) * rate);
         juce::AudioBuffer<float> block (2, 512);
         for (juce::int64 pos = 0; pos < total && ! threadShouldExit(); pos += 512)
         {
@@ -465,6 +732,67 @@ struct Bounce : juce::ThreadWithProgressWindow
     double rate, tail;
     std::function<void (juce::String)> done;
     juce::String error;
+};
+
+// the row names on the left of the mixer, lined up with the strips
+struct LabelColumn : juce::Component
+{
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (theme::panel);
+        g.setColour (juce::Colour (0xff0d1014));
+        g.fillRect (getWidth() - 1, 0, 1, getHeight());
+
+        const auto r = Strip::layoutRows (80, getHeight());
+        g.setFont (juce::Font (juce::FontOptions (8.5f)));
+        g.setColour (theme::dim);
+        auto row = [&] (juce::Rectangle<int> a, const char* text, bool top = false)
+        {
+            g.drawText (text, 0, a.getY() + (top ? 2 : 0), getWidth() - 5, top ? 10 : a.getHeight(),
+                        juce::Justification::centredRight);
+        };
+        row (r.setting, "Setting");
+        row (r.eq, "EQ", true);
+        row (r.input, "Input");
+        row (r.fx, "Audio FX", true);
+        row (r.sends, "Sends", true);
+        row (r.output, "Output");
+        row (r.group, "Group");
+        row (r.automation, "Automation");
+        row (r.icon, "Track Icon");
+        row (r.pan, "Pan");
+        row (r.db, "dB");
+        row (r.ms, "Mute / Solo");
+        row (r.name, "Name");
+    }
+};
+
+// audio device settings and the plug-in list controls
+struct SettingsPanel : juce::Component
+{
+    SettingsPanel (juce::AudioDeviceManager& dm, PluginLibrary& lib)
+        : selector (dm, 0, 2, 2, 2, false, false, true, false)
+    {
+        rescan.setTooltip ("Forget the cache and the blacklist and scan every plug-in again");
+        rescan.onClick = [&lib] { lib.scan (true); };
+        folder.onClick = [&lib] { lib.addFolder(); };
+        addAndMakeVisible (selector);
+        addAndMakeVisible (rescan);
+        addAndMakeVisible (folder);
+        setSize (500, 440);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        auto bar = r.removeFromBottom (44).reduced (8);
+        rescan.setBounds (bar.removeFromLeft (160));
+        folder.setBounds (bar.removeFromLeft (168).withTrimmedLeft (8));
+        selector.setBounds (r);
+    }
+
+    juce::AudioDeviceSelectorComponent selector;
+    juce::TextButton rescan { "Rescan plug-ins" }, folder { "Add VST3 folder..." };
 };
 
 class Mixer : public juce::Component, public juce::MenuBarModel, private juce::Timer
@@ -494,7 +822,18 @@ public:
         for (auto* b : { &tracksBtn, &mixerBtn, &pointerBtn, &cutBtn, &metro })
             b->setColour (juce::TextButton::buttonOnColourId, theme::accent);
         time.setJustificationType (juce::Justification::centred);
-        time.setFont (juce::Font (juce::FontOptions (18.0f)));
+        time.setFont (juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), 17.0f, juce::Font::plain)));
+        time.setColour (juce::Label::backgroundColourId, juce::Colour (0xff101010));
+        time.setColour (juce::Label::outlineColourId, juce::Colour (0xff050505));
+        time.setColour (juce::Label::textColourId, juce::Colour (0xfff0f0f0));
+
+        tracksBtn.setConnectedEdges (juce::Button::ConnectedOnRight); // segmented groups, as in Logic
+        mixerBtn.setConnectedEdges (juce::Button::ConnectedOnLeft);
+        play.setConnectedEdges (juce::Button::ConnectedOnRight);
+        stop.setConnectedEdges (juce::Button::ConnectedOnLeft | juce::Button::ConnectedOnRight);
+        record.setConnectedEdges (juce::Button::ConnectedOnLeft);
+        pointerBtn.setConnectedEdges (juce::Button::ConnectedOnRight);
+        cutBtn.setConnectedEdges (juce::Button::ConnectedOnLeft);
 
         tempo.setSliderStyle (juce::Slider::LinearBar);
         tempo.setRange (20.0, 300.0, 0.1);
@@ -530,18 +869,25 @@ public:
         zoom.setValue (timeline.getZoom(), juce::dontSendNotification);
         zoom.onValueChange = [this] { timeline.setZoom (zoom.getValue()); };
         timeline.onZoom = [this] (double v) { zoom.setValue (v, juce::dontSendNotification); };
+        timeline.onSnap = [this] (int id) { snapBox.setSelectedId (id); };
+        timeline.library = &library;
         setTool (Timeline::pointer);
 
         for (auto* c : std::initializer_list<juce::Component*> { &tracksBtn, &mixerBtn, &play, &stop, &record, &time, &audio,
                                                                   &addTrack, &addBus, &metro, &tempo, &timeSig, &snapBox,
-                                                                  &pointerBtn, &cutBtn, &zoom })
+                                                                  &pointerBtn, &cutBtn, &zoom, &cpu })
         {
             c->setWantsKeyboardFocus (false); // so Space and the other shortcuts stay with the window
             addAndMakeVisible (c);
         }
         addChildComponent (timeline);
+        addChildComponent (labels);
+        scanBar.setPercentageDisplay (false);
+        scanBar.setTextToDisplay ("Scanning plug-ins...");
+        addChildComponent (scanBar);
 
         library.load();
+        engine.vstFormat = &library.format; // where Event FX chains get their plug-ins
         recent.setMaxNumberOfItems (8);
         recent.restoreFromString (appFile ("recent.txt").loadFileAsString());
         const auto saved = juce::parseXML (settingsFile());
@@ -650,41 +996,62 @@ public:
         if (juce::Component::getCurrentlyFocusedComponent() == nullptr) grabKeyboardFocus();
     }
 
-    void paint (juce::Graphics& g) override { g.fillAll (theme::bg); }
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (theme::bg);
+        const int w = getWidth();
+        g.setColour (theme::panel.brighter (0.08f));
+        g.fillRect (0, 0, w, 44);
+        g.setColour (theme::panel);
+        g.fillRect (0, 44, w, toolbarBottom - 44);
+        g.setColour (juce::Colours::white.withAlpha (0.09f));
+        g.fillRect (0, 44, w, 1);
+        g.setColour (juce::Colour (0xff0d1014));
+        g.fillRect (0, 43, w, 1);
+        g.fillRect (0, toolbarBottom - 1, w, 1);
+    }
 
     void resized() override
     {
         auto r = getLocalBounds().reduced (6);
         auto bar = r.removeFromTop (38).withTrimmedBottom (6);
-        tracksBtn.setBounds (bar.removeFromLeft (64));
-        mixerBtn.setBounds (bar.removeFromLeft (64).withTrimmedLeft (2));
-        addTrack.setBounds (bar.removeFromLeft (80).withTrimmedLeft (8));
-        addBus.setBounds (bar.removeFromLeft (64).withTrimmedLeft (4));
-        audio.setBounds (bar.removeFromRight (90));
+        auto fit = [] (juce::Rectangle<int> a, int h = 24) { return a.withSizeKeepingCentre (a.getWidth(), h); };
+        tracksBtn.setBounds (fit (bar.removeFromLeft (64)));
+        mixerBtn.setBounds (fit (bar.removeFromLeft (64)));
+        addTrack.setBounds (fit (bar.removeFromLeft (80).withTrimmedLeft (8)));
+        addBus.setBounds (fit (bar.removeFromLeft (64).withTrimmedLeft (4)));
+        audio.setBounds (fit (bar.removeFromRight (90)));
+        cpu.setBounds (fit (bar.removeFromRight (72)));
         auto centre = getLocalBounds().withSizeKeepingCentre (340, 0).withY (bar.getY()).withHeight (bar.getHeight());
-        play.setBounds (centre.removeFromLeft (50).reduced (2, 0));
-        stop.setBounds (centre.removeFromLeft (50).reduced (2, 0));
-        record.setBounds (centre.removeFromLeft (50).reduced (2, 0));
-        time.setBounds (centre);
+        play.setBounds (fit (centre.removeFromLeft (50)));
+        stop.setBounds (fit (centre.removeFromLeft (50)));
+        record.setBounds (fit (centre.removeFromLeft (50)));
+        time.setBounds (fit (centre.reduced (8, 0), 26));
 
         auto tools = r.removeFromTop (30).withTrimmedBottom (4);
-        metro.setBounds (tools.removeFromLeft (64));
-        tempo.setBounds (tools.removeFromLeft (112).reduced (4, 0));
-        timeSig.setBounds (tools.removeFromLeft (68).reduced (2, 0));
-        snapBox.setBounds (tools.removeFromLeft (112).reduced (2, 0));
-        pointerBtn.setBounds (tools.removeFromLeft (62).reduced (2, 0));
-        cutBtn.setBounds (tools.removeFromLeft (50).reduced (2, 0));
+        metro.setBounds (fit (tools.removeFromLeft (64), 22));
+        tempo.setBounds (fit (tools.removeFromLeft (112).reduced (4, 0), 22));
+        timeSig.setBounds (fit (tools.removeFromLeft (68).reduced (2, 0), 22));
+        snapBox.setBounds (fit (tools.removeFromLeft (112).reduced (2, 0), 22));
+        pointerBtn.setBounds (fit (tools.removeFromLeft (62), 22));
+        cutBtn.setBounds (fit (tools.removeFromLeft (50), 22));
         zoom.setBounds (tools.removeFromRight (180));
+        scanBar.setBounds (tools.removeFromRight (200).reduced (4, 3));
 
+        toolbarBottom = r.getY();
+        r = getLocalBounds().withTrimmedTop (toolbarBottom); // below the toolbar the views run edge to edge
         timeline.setBounds (r);
         if (strips.isEmpty()) return;
-        strips.getLast()->setBounds (r.removeFromRight (100).withTrimmedBottom (10).reduced (2, 0));
-        viewport.setBounds (r.withTrimmedRight (8));
 
-        const int w = 98, height = viewport.getHeight() - 10;
+        const int w = stripWidth;
+        strips.getLast()->setBounds (r.removeFromRight (w).withTrimmedBottom (10)); // the master stays at the right
+        labels.setBounds (r.removeFromLeft (labelWidth).withTrimmedBottom (10));
+        viewport.setBounds (r);
+
+        const int height = viewport.getHeight() - 10;
         content.setSize (w * (strips.size() - 1), height);
         for (int i = 0; i < strips.size() - 1; ++i)
-            strips[i]->setBounds (i * w, 0, w - 4, height);
+            strips[i]->setBounds (i * w, 0, w, height); // the others run to the right and scroll
     }
 
 private:
@@ -880,6 +1247,8 @@ private:
         for (auto& c : engine.tracks) addStrip (*c, content);
         for (auto& c : engine.buses)  addStrip (*c, content);
         addStrip (engine.master, *this);
+        for (int i = 0; i < (int) engine.tracks.size(); ++i)
+            strips[i]->number = i + 1; // tracks come first; buses and the master have no number
         timeline.rebuild();
         syncTransport();
         applyView();
@@ -914,6 +1283,7 @@ private:
             });
         };
         s->onClearSolo = [this] { clearSolos(); };
+        s->onGroupMoved = [this] { for (auto* x : strips) x->syncFader(); };
         parent.addAndMakeVisible (s);
     }
 
@@ -940,6 +1310,7 @@ private:
     {
         timeline.setVisible (tracksView);
         viewport.setVisible (! tracksView);
+        labels.setVisible (! tracksView);
         if (! strips.isEmpty()) strips.getLast()->setVisible (! tracksView); // the master
         tracksBtn.setToggleState (tracksView, juce::dontSendNotification);
         mixerBtn.setToggleState (! tracksView, juce::dontSendNotification);
@@ -1004,7 +1375,8 @@ private:
 
         // what was recorded arrived late by the device latency, so the regions move earlier by that much
         auto* device = devices.getCurrentAudioDevice();
-        const double lag = device != nullptr ? (device->getInputLatencyInSamples() + device->getOutputLatencyInSamples())
+        const double lag = device != nullptr ? (device->getInputLatencyInSamples() + device->getOutputLatencyInSamples()
+                                                    + engine.latency.load())
                                                    / device->getCurrentSampleRate()
                                              : 0.0;
 
@@ -1040,11 +1412,8 @@ private:
 
     void showAudioSettings()
     {
-        auto* selector = new juce::AudioDeviceSelectorComponent (devices, 0, 2, 2, 2, false, false, true, false);
-        selector->setSize (500, 400);
-
         juce::DialogWindow::LaunchOptions o;
-        o.content.setOwned (selector);
+        o.content.setOwned (new SettingsPanel (devices, library));
         o.dialogTitle = "Audio";
         o.dialogBackgroundColour = theme::panel;
         o.resizable = false;
@@ -1054,7 +1423,32 @@ private:
     void timerCallback() override
     {
         for (auto* s : strips) s->tick();
+        if (engine.takeEdited()) doc.touch(); // changes made in a plug-in's own window
+        if (++ticks % 15 == 0 && engine.refreshFx()) // twice a second: Event FX changes into their regions
+        {
+            doc.touch();
+            timeline.reloadClips();
+        }
+        if (! engine.fxProblems.isEmpty())
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Event FX",
+                                                    engine.fxProblems.joinIntoString ("\n"));
+            engine.fxProblems.clear();
+        }
+
+        const int load = juce::roundToInt (devices.getCpuUsage() * 100.0);
+        cpu.setText ("CPU " + juce::String (load) + "%", juce::dontSendNotification);
+        cpu.setColour (juce::Label::textColourId, load > 80 ? theme::rec : load > 50 ? theme::accent : theme::dim);
+
+        if (const auto name = engine.takeCrashed(); name.isNotEmpty())
+        {
+            for (auto* s : strips) s->repaint();
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Plug-in bypassed",
+                                                    name + " failed and was switched off. Save and restart soon.");
+        }
+
         timeline.tick();
+        scanBar.setVisible (library.scanning());
         const double pos = engine.position;
         const auto ms = (juce::int64) (pos * 1000.0);
         const int beats = engine.beats;
@@ -1077,6 +1471,7 @@ private:
     }
 
     static constexpr double rates[] { 44100.0, 48000.0, 88200.0, 96000.0 };
+    static constexpr int stripWidth = 80, labelWidth = 56;
     static constexpr int numSigs = 15;
     static constexpr int sigs[numSigs][2] { { 2, 4 }, { 3, 4 }, { 4, 4 }, { 5, 4 }, { 6, 4 }, { 7, 4 }, { 3, 8 }, { 5, 8 },
                                             { 6, 8 }, { 7, 8 }, { 9, 8 }, { 12, 8 }, { 2, 2 }, { 3, 2 }, { 4, 2 } };
@@ -1086,16 +1481,20 @@ private:
     Doc doc;                            // holds plug-ins for undo: destroyed before the library
     juce::AudioDeviceManager devices;
     juce::Component content;            // before viewport and strips: destroyed after them
+    LabelColumn labels;
+    int toolbarBottom = 74;
     juce::Viewport viewport;
     Timeline timeline { engine, doc };  // after engine and doc, which its views point to
     juce::OwnedArray<Strip> strips;
     juce::TextButton play { "Play" }, stop { "Stop" }, record { "Rec" }, audio { "Audio..." },
-        addTrack { "+ Kanal" }, addBus { "+ Bus" }, tracksBtn { "Tracks" }, mixerBtn { "Mixer" },
+        addTrack { "+ Kanal" }, addBus { "+ Aux" }, tracksBtn { "Tracks" }, mixerBtn { "Mixer" },
         metro { "Metro" }, pointerBtn { "Select" }, cutBtn { "Cut" };
     juce::Slider tempo, zoom;
+    juce::ProgressBar scanBar { library.progress }; // plug-in scan, shown only while it runs
     juce::ComboBox timeSig, snapBox;
-    juce::Label time;
+    juce::Label time, cpu;
     bool tracksView = true;
+    int ticks = 0;
     juce::Component::SafePointer<juce::DialogWindow> dialog;
     juce::TooltipWindow tooltips { this };
     juce::File projectFile;

@@ -19,22 +19,13 @@ public:
 
         if (commandLine.contains ("--selftest"))
         {
-            setApplicationReturnValue (engineSelfTest() && projectSelfTest() ? 0 : 1);
+            setApplicationReturnValue (engineSelfTest() && projectSelfTest() && revSelfTest() ? 0 : 1);
             quit();
             return;
         }
 
-        auto& lf = juce::LookAndFeel::getDefaultLookAndFeel();
-        lf.setColour (juce::TextButton::buttonColourId, theme::slot);
-        lf.setColour (juce::TextButton::textColourOffId, theme::text);
-        lf.setColour (juce::TextButton::textColourOnId, theme::bg);
-        lf.setColour (juce::Label::textColourId, theme::text);
-        lf.setColour (juce::Slider::thumbColourId, theme::text);
-        lf.setColour (juce::Slider::trackColourId, theme::accent);
-        lf.setColour (juce::Slider::backgroundColourId, theme::bg);
-        lf.setColour (juce::Slider::textBoxTextColourId, theme::dim);
-        lf.setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
-
+        look = std::make_unique<DeskLook>(); // after JUCE is up, before any component
+        juce::LookAndFeel::setDefaultLookAndFeel (look.get());
         window = std::make_unique<Window>();
     }
 
@@ -44,7 +35,12 @@ public:
         else window->mixer->guard ([this] { quit(); }); // asks about unsaved changes first
     }
 
-    void shutdown() override { window.reset(); }
+    void shutdown() override
+    {
+        window.reset();
+        juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
+        look.reset();
+    }
 
 private:
     struct Window : juce::DocumentWindow
@@ -68,6 +64,7 @@ private:
         Mixer* mixer = nullptr;
     };
 
+    std::unique_ptr<DeskLook> look; // before window: outlives it
     std::unique_ptr<Window> window;
 };
 

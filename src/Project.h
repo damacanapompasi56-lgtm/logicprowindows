@@ -1,5 +1,6 @@
 #pragma once
 #include "Engine.h"
+#include "ReverseReverb.h"
 
 // project files are JSON: channels, faders, audio paths, plug-ins with their state, sends and routing
 namespace project
@@ -11,6 +12,41 @@ namespace project
         for (size_t i = 0; i < e.buses.size(); ++i)
             if (e.buses[i].get() == c) return (int) i;
         return -1;
+    }
+
+    inline var fxToVar (const EventSetup& fx)
+    {
+        juce::Array<var> slots;
+        for (auto& s : fx.slots)
+        {
+            if (s.desc.name.isEmpty()) { slots.add (var()); continue; }
+            auto* so = new juce::DynamicObject();
+            so->setProperty ("desc", s.desc.createXml()->toString());
+            so->setProperty ("state", s.state.toBase64Encoding());
+            so->setProperty ("bypass", s.bypass);
+            slots.add (var (so));
+        }
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("post", fx.post);
+        o->setProperty ("slots", slots);
+        return var (o);
+    }
+
+    inline std::shared_ptr<const EventSetup> fxFromVar (const var& v)
+    {
+        auto fx = std::make_shared<EventSetup>();
+        fx->post = (bool) v.getProperty ("post", false);
+        const auto list = v.getProperty ("slots", var());
+        if (auto* a = list.getArray())
+            for (int i = 0; i < juce::jmin (EventSetup::numSlots, a->size()); ++i)
+            {
+                const auto& sv = a->getReference (i);
+                auto xml = juce::parseXML (sv.getProperty ("desc", var()).toString());
+                if (xml == nullptr || ! fx->slots[i].desc.loadFromXml (*xml)) continue;
+                fx->slots[i].state.fromBase64Encoding (sv.getProperty ("state", var()).toString());
+                fx->slots[i].bypass = (bool) sv.getProperty ("bypass", false);
+            }
+        return fx;
     }
 
     inline var describe (Engine& e, Channel& c, const juce::File& dir)
@@ -25,6 +61,7 @@ namespace project
         o->setProperty ("solo", c.solo.load());
         o->setProperty ("mono", c.mono.load());
         o->setProperty ("invert", c.invert.load());
+        o->setProperty ("group", c.group);
         o->setProperty ("output", busIndex (e, c.output));
 
         o->setProperty ("input", c.inputSel.load());
@@ -33,12 +70,29 @@ namespace project
         juce::Array<var> regions, lanes;
         for (auto& clip : e.getClips (c))
         {
+            const auto source = clip.original()->file;
             auto* co = new juce::DynamicObject();
-            co->setProperty ("file", clip.src->file.getFullPathName());
-            co->setProperty ("fileRel", clip.src->file.getRelativePathFrom (dir)); // fallback if the project folder moves
+            co->setProperty ("file", source.getFullPathName());
+            co->setProperty ("fileRel", source.getRelativePathFrom (dir)); // fallback if the project folder moves
             co->setProperty ("start", clip.start);
             co->setProperty ("offset", clip.offset);
             co->setProperty ("length", clip.length);
+            co->setProperty ("name", clip.name);
+            co->setProperty ("colour", clip.colour.toString());
+            co->setProperty ("span", clip.span);
+            co->setProperty ("gainDb", (double) clip.gainDb);
+            co->setProperty ("fadeIn", clip.fadeIn);
+            co->setProperty ("fadeOut", clip.fadeOut);
+            co->setProperty ("curveIn", clip.curveIn);
+            co->setProperty ("curveOut", clip.curveOut);
+            co->setProperty ("reverse", clip.reverse);
+            co->setProperty ("stretch", clip.stretch);
+            co->setProperty ("semis", (double) clip.semis);
+            co->setProperty ("mute", clip.mute);
+            co->setProperty ("lock", clip.lock);
+            if (clip.rev != nullptr) co->setProperty ("rev", revio::toVar (*clip.rev));
+            const auto fx = clip.run != nullptr ? e.snapshotFx (*clip.run) : clip.fx;
+            if (fx != nullptr) co->setProperty ("fx", fxToVar (*fx));
             regions.add (var (co));
         }
 
@@ -129,6 +183,7 @@ namespace project
             c.solo = (bool) v.getProperty ("solo", false);
             c.mono = (bool) v.getProperty ("mono", false);
             c.invert = (bool) v.getProperty ("invert", false);
+            c.group = juce::jlimit (0, 8, (int) v.getProperty ("group", 0));
 
             c.inputSel = juce::jlimit (0, 2, (int) v.getProperty ("input", 0));
 
@@ -160,6 +215,22 @@ namespace project
                     clip.start = (double) cv.getProperty ("start", 0.0);
                     clip.offset = (double) cv.getProperty ("offset", 0.0);
                     clip.length = (double) cv.getProperty ("length", 0.0);
+                    clip.name = cv.getProperty ("name", "").toString();
+                    clip.colour = juce::Colour::fromString (cv.getProperty ("colour", "0").toString());
+                    clip.span = (double) cv.getProperty ("span", 0.0);
+                    clip.gainDb = (float) (double) cv.getProperty ("gainDb", 0.0);
+                    clip.fadeIn = (double) cv.getProperty ("fadeIn", 0.0);
+                    clip.fadeOut = (double) cv.getProperty ("fadeOut", 0.0);
+                    clip.curveIn = (int) cv.getProperty ("curveIn", 0);
+                    clip.curveOut = (int) cv.getProperty ("curveOut", 0);
+                    clip.reverse = (bool) cv.getProperty ("reverse", false);
+                    clip.stretch = juce::jlimit (0.25, 4.0, (double) cv.getProperty ("stretch", 1.0));
+                    clip.semis = (float) juce::jlimit (-24.0, 24.0, (double) cv.getProperty ("semis", 0.0));
+                    clip.mute = (bool) cv.getProperty ("mute", false);
+                    clip.lock = (bool) cv.getProperty ("lock", false);
+                    e.conform (clip);
+                    if (cv.hasProperty ("rev")) clip.rev = revio::fromVar (e, cv.getProperty ("rev", var()), src->file);
+                    if (cv.hasProperty ("fx")) clip.fx = fxFromVar (cv.getProperty ("fx", var()));
                     clips.push_back (clip);
                 }
                 e.setClips (c, std::move (clips));
@@ -256,6 +327,8 @@ namespace project
         each (e.buses, busList);
         each (e.tracks, trackList);
 
+        problems.addArray (e.fxProblems);
+        e.fxProblems.clear();
         return problems.joinIntoString ("\n");
     }
 }
@@ -284,6 +357,9 @@ inline bool projectSelfTest()
     auto region = e.makeClip (src, 2.0);
     region.offset = 0.01;
     region.length = 0.05;
+    auto fx = std::make_shared<EventSetup>();
+    fx->post = true;
+    region.fx = fx;
     e.setClips (*e.tracks[2], { region });
     e.setPoints (*e.tracks[2], LaneKey { 1, 0, 0 }, { { 0.0, -1.0f }, { 4.0, 1.0f } }, "Pan");
     e.setAutoMode (*e.tracks[2], autoRead);
@@ -297,6 +373,7 @@ inline bool projectSelfTest()
     kick.pan = -0.5f;
     kick.mute = true;
     kick.invert = true;
+    kick.group = 3;
     e.route (kick.output, &bus);
     auto& send = e.tracks[0]->sends[2];
     e.route (send.target, &bus);
@@ -313,11 +390,12 @@ inline bool projectSelfTest()
     const auto pts = e.getPoints (*e.tracks[2], LaneKey { 1, 0, 0 });
     const bool saved = clips.size() == 1 && std::abs (clips[0].start - 2.0) < 1.0e-9
                     && std::abs (clips[0].offset - 0.01) < 1.0e-9 && std::abs (clips[0].length - 0.05) < 1.0e-9
+                    && clips[0].fx != nullptr && clips[0].fx->post
                     && pts.size() == 2 && std::abs (pts[1].v - 1.0f) < 1.0e-6f && e.tracks[2]->autoMode == autoRead
                     && e.bpm == 90.0 && e.beats == 3 && e.unit == 8;
 
     return saved && problems.isEmpty() && e.tracks.size() == 8 && e.buses.size() == 1 && e.buses[0]->name == "Drums"
-        && k.name == "Kick" && k.gain == 0.5f && k.pan == -0.5f && k.mute && k.invert && ! k.solo
+        && k.name == "Kick" && k.gain == 0.5f && k.pan == -0.5f && k.mute && k.invert && k.group == 3 && ! k.solo
         && k.output == e.buses[0].get() && s.target == e.buses[0].get() && s.gain == 0.125f && s.pre
         && e.tracks[0]->output == nullptr && e.tracks[0]->sends[0].target == nullptr;
 }

@@ -1,12 +1,16 @@
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <map>
+#include "Eq.h"
+#include "Clips.h"
 
 struct Insert : juce::AudioProcessorParameter::Listener
 {
     std::unique_ptr<juce::AudioPluginInstance> plugin;
     std::unique_ptr<juce::Component> window; // declared after plugin: destroyed first
-    std::atomic<bool> bypass { false };
+    std::atomic<bool> bypass { false }, crashed { false };
+    bool reported = false; // message thread: the crash warning was shown
+    std::atomic<bool> edited { false }; // a parameter changed in the plug-in's editor
     std::unique_ptr<std::atomic<bool>[]> touched; // per parameter: held by the plug-in's own editor
     int numTouched = 0;
 
@@ -29,14 +33,101 @@ struct Insert : juce::AudioProcessorParameter::Listener
                 p->removeListener (this);
     }
 
-    void parameterValueChanged (int, float) override {}
+    void parameterValueChanged (int, float) override { edited = true; }
     void parameterGestureChanged (int i, bool starting) override
     {
+        edited = true;
         if (i >= 0 && i < numTouched) touched[(size_t) i] = starting;
     }
 };
 
 struct Channel;
+
+// delay line for plug-in delay compensation; allocated on the message thread
+struct Delay
+{
+    static constexpr int size = 1 << 15; // longest compensation, in samples
+    juce::AudioBuffer<float> ring;
+    int pos = 0;
+
+    void prepare() { ring.setSize (2, size); ring.clear(); pos = 0; }
+    void reset() { ring.clear(); pos = 0; } // no allocation: for the audio thread
+
+    void run (const juce::AudioBuffer<float>& in, juce::AudioBuffer<float>& out, int n, int delay)
+    {
+        delay = juce::jlimit (0, size - 1, delay);
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            auto* r = ring.getWritePointer (ch);
+            const auto* src = in.getReadPointer (ch);
+            auto* dst = out.getWritePointer (ch);
+            for (int i = 0; i < n; ++i)
+            {
+                r[(pos + i) & (size - 1)] = src[i];
+                dst[i] = r[(pos + i - delay) & (size - 1)];
+            }
+        }
+        pos = (pos + n) & (size - 1);
+    }
+};
+
+// the live Event FX chain of one region: VST3 slots that only that region's sound passes through. the region keeps
+// the plain data (EventSetup); the audio thread only works with this
+struct EventRuntime
+{
+    static constexpr int numSlots = EventSetup::numSlots;
+
+    int id = 0;                              // the region it belongs to
+    std::shared_ptr<const EventSetup> setup; // what was last saved into the region; message thread
+    std::unique_ptr<Insert> slots[numSlots];
+    bool failed[numSlots] {};                // the setup has a plug-in here that could not be loaded
+    std::atomic<bool> post { false };        // false = before the channel strip, true = after it
+    std::unique_ptr<juce::Component> window; // the Event FX window; declared after slots: destroyed first
+    bool stale = false;                      // a slot was changed: save into the region again; message thread
+    juce::AudioBuffer<float> buf;
+    Delay trim;                              // post: lines this chain up with the slowest one on the channel
+    double rate = 0.0;
+    int block = 0;
+    juce::int64 expect = -1, quiet = 0;      // audio thread: the next block it expects, silent samples since the end
+
+    int latency() const
+    {
+        int total = 0;
+        for (auto& s : slots)
+            if (s != nullptr && s->plugin != nullptr && ! s->bypass && ! s->crashed)
+                total += s->plugin->getLatencySamples();
+        return total;
+    }
+
+    double tailSeconds() const // what the plug-ins say; many say 0, the engine then waits for silence
+    {
+        double t = 0.0;
+        for (auto& s : slots)
+            if (s != nullptr && s->plugin != nullptr && ! s->bypass && ! s->crashed)
+                t = juce::jmax (t, s->plugin->getTailLengthSeconds());
+        return std::isfinite (t) ? juce::jmin (t, 30.0) : 30.0;
+    }
+
+    void restart() // a fresh start: no old tail, no old delay line
+    {
+        for (auto& s : slots)
+            if (s != nullptr && s->plugin != nullptr) s->plugin->reset();
+        trim.reset();
+        quiet = 0;
+    }
+};
+
+// false if the plug-in crashed or threw. kept free of C++ objects, as __try requires
+inline bool processGuarded (juce::AudioProcessor& p, juce::AudioBuffer<float>& b, juce::MidiBuffer& m)
+{
+   #if JUCE_MSVC
+    __try { p.processBlock (b, m); return true; }
+    __except (1) { return false; }
+   #else
+    p.processBlock (b, m);
+    return true;
+   #endif
+}
 
 struct Send
 {
@@ -44,44 +135,8 @@ struct Send
     std::atomic<float> gain { 0.25f };
     std::atomic<bool> pre { false };
     float last = 0.0f;
+    Delay delay;
 };
-
-// decoded audio, shared by every region that uses it
-struct Source
-{
-    juce::AudioBuffer<float> audio;
-    double rate = 44100.0;
-    juce::File file;
-    juce::String name;
-};
-
-// a region: seconds on the timeline, seconds into the source, duration
-struct Clip
-{
-    int id = 0;
-    std::shared_ptr<const Source> src;
-    double start = 0.0, offset = 0.0, length = 0.0;
-    double end() const { return start + length; }
-};
-
-// splits the clip with this id at timeline time t; false if t is not inside it
-inline bool splitClip (std::vector<Clip>& clips, int id, double t, int newId)
-{
-    for (auto& c : clips)
-        if (c.id == id)
-        {
-            if (t <= c.start + 1.0e-4 || t >= c.end() - 1.0e-4) return false;
-            Clip right = c;
-            right.id = newId;
-            right.start = t;
-            right.offset = c.offset + (t - c.start);
-            right.length = c.end() - t;
-            c.length = t - c.start;
-            clips.push_back (right); // invalidates c
-            return true;
-        }
-    return false;
-}
 
 struct LaneKey // what an automation lane controls: 0 volume (dB), 1 pan, 2 plug-in parameter (0..1)
 {
@@ -151,8 +206,12 @@ struct Channel // a track, a bus (aux) or the master
     std::atomic<bool> mute { false }, solo { false }, mono { false }, invert { false }, armed { false },
         touchGain { false }, touchPan { false };
     std::atomic<int> autoMode { 0 }, inputSel { 0 }; // input: 0 = in 1, 1 = in 2, 2 = in 1+2
+    int group = 0; // fader group, 0 = none; message thread only
     float last[2] {}, outLast = 0.0f;
     bool carry = false, lead = false; // solo path, audio thread only
+    Delay delay; // on the way to the output
+    Delay postDelay; // the channel's own signal waits here while a Post-Strip Event FX chain has latency
+    int inLat = 0, outLat = 0;
 };
 
 struct Take { Channel* channel; juce::File file; double start; };
@@ -166,7 +225,8 @@ public:
     juce::AudioBuffer<float> mix;
     std::atomic<bool> playing { false }, recording { false }, metronome { false }, autoChanged { false };
     std::atomic<double> position { 0.0 }, bpm { 120.0 };
-    std::atomic<int> beats { 4 }, unit { 4 };
+    std::atomic<int> beats { 4 }, unit { 4 }, latency { 0 }; // latency: plug-ins, in samples
+    static constexpr size_t maxPoints = 20000; // room reserved per automation lane
 
     Engine()
     {
@@ -186,9 +246,9 @@ public:
         c->name = bus ? "Bus " + juce::String (++busCount) : "Kanal " + juce::String (++trackCount);
         if (bus) c->colour = juce::Colour (0xffe6d34a);
         auto& ref = *c;
+        prepareChannel (ref); // allocates, so before the lock: the audio thread cannot see it yet
 
         const juce::ScopedLock sl (lock);
-        prepareChannel (ref);
         (bus ? buses : tracks).push_back (std::move (c));
         updateOrder();
         return ref;
@@ -274,6 +334,51 @@ public:
         return c;
     }
 
+    juce::File mediaDir; // where new audio files go; empty = Documents/MixDesk/Audio
+
+    // makes src match the region's reverse, stretch and pitch; the file's own audio stays as it is
+    void conform (Clip& c)
+    {
+        const auto orig = c.original();
+        c.orig = orig;
+        c.src = orig;
+        if (orig->audio.getNumSamples() == 0
+            || (! c.reverse && std::abs (c.stretch - 1.0) < 1.0e-6 && std::abs (c.semis) < 1.0e-3f))
+            return;
+
+        const auto key = orig->file.getFullPathName() + "|" + juce::String ((int) c.reverse) + "|"
+                             + juce::String (c.stretch, 6) + "|" + juce::String (c.semis, 2);
+        if (auto cached = sources[key].lock()) { c.src = cached; return; }
+
+        auto s = std::make_shared<Source>();
+        s->audio = processAudio (orig->audio, c.reverse, c.stretch, c.semis);
+        s->rate = orig->rate;
+        s->file = orig->file;
+        s->name = orig->name;
+        sources[key] = s;
+        c.src = s;
+    }
+
+    // writes audio to a new 32-bit WAV and reads it back as a source; nullptr if it cannot be written
+    std::shared_ptr<const Source> writeNewSource (const juce::AudioBuffer<float>& audio, double rate, const juce::String& name)
+    {
+        const auto folder = mediaDir != juce::File()
+                                ? mediaDir
+                                : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("MixDesk/Audio");
+        folder.createDirectory();
+        const auto file = folder.getNonexistentChildFile (juce::File::createLegalFileName (name), ".wav");
+        {
+            juce::WavAudioFormat wav;
+            std::unique_ptr<juce::FileOutputStream> stream (file.createOutputStream());
+            if (stream == nullptr) return nullptr;
+            std::unique_ptr<juce::AudioFormatWriter> writer (wav.createWriterFor (stream.get(), rate, 2, 32, {}, 0));
+            if (writer == nullptr) return nullptr;
+            stream.release(); // the writer owns it now
+            if (! writer->writeFromAudioSampleBuffer (audio, 0, audio.getNumSamples())) return nullptr;
+        }
+        return readSource (file);
+    }
+
     std::vector<Clip> getClips (Channel& c)
     {
         const juce::ScopedLock sl (lock);
@@ -282,11 +387,162 @@ public:
 
     void setClips (Channel& c, std::vector<Clip> clips)
     {
+        resolveFx (clips); // the plug-in chains are built here, outside the audio lock
+        setClipsLocked (c, std::move (clips));
+    }
+
+    void setClipsLocked (Channel& c, std::vector<Clip> clips)
+    {
         {
             const juce::ScopedLock sl (lock);
             std::swap (c.clips, clips);
         }
         // the old list (and any source only it used) dies here, outside the audio lock
+    }
+
+    // --- Event FX: VST3 chains that only one region's sound passes through ---
+
+    juce::AudioPluginFormat* vstFormat = nullptr;       // where the chains get their plug-ins; set by the owner
+    juce::StringArray fxProblems;                       // plug-ins a chain could not load, to tell the person
+    std::map<int, std::shared_ptr<EventRuntime>> fxRuns; // by region id; kept after a delete, so undo gets it back
+    std::vector<std::unique_ptr<Insert>> fxDead;        // plug-ins that were taken out, for the same reason
+
+    // the live chain of a region, built from its setup (message thread); nullptr without a plug-in format
+    std::shared_ptr<EventRuntime> buildRun (int id, std::shared_ptr<const EventSetup> setup)
+    {
+        if (vstFormat == nullptr || setup == nullptr) return nullptr;
+
+        auto r = std::make_shared<EventRuntime>();
+        r->id = id;
+        r->setup = setup;
+        r->post = setup->post;
+        for (int i = 0; i < EventRuntime::numSlots; ++i)
+        {
+            const auto& slot = setup->slots[i];
+            if (slot.desc.name.isEmpty()) continue;
+
+            juce::String error;
+            auto insert = makeInsert (*vstFormat, slot.desc, error, slot.state.getSize() > 0 ? &slot.state : nullptr);
+            if (insert == nullptr)
+            {
+                r->failed[i] = true;
+                fxProblems.add ("Event FX: " + slot.desc.name + ": " + error);
+                continue;
+            }
+            insert->bypass = slot.bypass;
+            r->slots[i] = std::move (insert);
+        }
+        prepareRun (*r);
+        return r;
+    }
+
+    // the chain as plain data, with the plug-ins' states as they are now
+    std::shared_ptr<const EventSetup> snapshotFx (const EventRuntime& r) const
+    {
+        auto s = std::make_shared<EventSetup>();
+        s->post = r.post;
+        for (int i = 0; i < EventRuntime::numSlots; ++i)
+        {
+            if (auto& in = r.slots[i]; in != nullptr && in->plugin != nullptr)
+            {
+                s->slots[i].desc = in->plugin->getPluginDescription();
+                in->plugin->getStateInformation (s->slots[i].state);
+                s->slots[i].bypass = in->bypass;
+            }
+            else if (r.failed[i] && r.setup != nullptr) // not loaded now: keep what the project had
+                s->slots[i] = r.setup->slots[i];
+        }
+        return s;
+    }
+
+    // puts a plug-in (or nothing) in a slot; the old one is kept alive because undo steps of its window point at it
+    void fxExchange (EventRuntime& r, int i, std::unique_ptr<Insert> next)
+    {
+        {
+            const juce::ScopedLock sl (lock);
+            std::swap (r.slots[i], next);
+            r.failed[i] = false;
+            r.stale = true;
+        }
+        if (next != nullptr)
+        {
+            if (next->window != nullptr) next->window->setVisible (false);
+            fxDead.push_back (std::move (next));
+        }
+    }
+
+    void fxMove (EventRuntime& r, int from, int to)
+    {
+        auto moved = std::make_shared<EventSetup> (*r.setup); // slots that failed to load move too
+        auto rotate = [from, to] (auto* a)
+        {
+            if (from < to) std::rotate (a + from, a + from + 1, a + to + 1);
+            else           std::rotate (a + to, a + from, a + from + 1);
+        };
+        rotate (moved->slots);
+
+        const juce::ScopedLock sl (lock);
+        rotate (r.slots);
+        rotate (r.failed);
+        r.setup = moved;
+        r.stale = true;
+    }
+
+    void fxRoute (EventRuntime& r, bool post)
+    {
+        const juce::ScopedLock sl (lock);
+        r.post = post;
+        r.expect = -1;
+    }
+
+    // the region's live chain, made empty if it has none yet
+    std::shared_ptr<EventRuntime> openFx (Channel& c, int id)
+    {
+        auto clips = getClips (c);
+        for (auto& clip : clips)
+            if (clip.id == id && clip.fx == nullptr) clip.fx = std::make_shared<EventSetup>();
+        setClips (c, std::move (clips));
+        const auto it = fxRuns.find (id);
+        return it != fxRuns.end() ? it->second : nullptr;
+    }
+
+    // where the last Event FX tail ends, as far as the plug-ins say
+    double fxEndSeconds() const
+    {
+        double end = 0.0;
+        for (auto& c : tracks)
+            for (auto& clip : c->clips)
+                if (clip.run != nullptr && ! clip.mute)
+                    end = juce::jmax (end, clip.end() + clip.run->tailSeconds());
+        return end;
+    }
+
+    // keeps what the regions saved in step with their live chains (parameter edits, bypass in a plug-in window).
+    // true if a region changed (message thread)
+    bool refreshFx()
+    {
+        bool any = false;
+        for (auto& [id, r] : fxRuns)
+        {
+            bool dirty = r->stale || r->setup->post != r->post.load();
+            for (int i = 0; i < EventRuntime::numSlots; ++i)
+                if (auto& s = r->slots[i]; s != nullptr)
+                {
+                    dirty = s->edited.exchange (false) || dirty;
+                    dirty = dirty || s->bypass.load() != r->setup->slots[i].bypass;
+                }
+            if (! dirty) continue;
+
+            r->stale = false;
+            const auto fresh = snapshotFx (*r);
+            const juce::ScopedLock sl (lock);
+            r->setup = fresh;
+            for (auto& c : tracks)
+                for (auto& clip : c->clips)
+                    if (clip.run == r) clip.fx = fresh;
+            any = true;
+        }
+        return any;
     }
 
     // --- automation ---
@@ -314,6 +570,7 @@ public:
     // creates the lane when it does not exist yet
     void setPoints (Channel& c, const LaneKey& k, std::vector<AutoPoint> pts, const juce::String& name = {})
     {
+        pts.reserve (pts.size() + maxPoints);
         const juce::ScopedLock sl (lock);
         auto* l = findLane (c, k);
         if (l == nullptr)
@@ -344,6 +601,7 @@ public:
                     c.lanes.emplace_back();
                     c.lanes.back().key = k;
                     c.lanes.back().name = k.kind == 0 ? "Volume" : "Pan";
+                    c.lanes.back().pts.reserve (maxPoints);
                 }
     }
 
@@ -354,7 +612,10 @@ public:
                                         juce::String& error, const juce::MemoryBlock* state = nullptr)
     {
         auto insert = std::make_unique<Insert>();
-        insert->plugin = format.createInstanceFromDescription (d, sampleRate, blockSize, error);
+        if (d.pluginFormatName == "MixDesk") // built in
+            insert->plugin = std::make_unique<ChannelEq>();
+        else
+            insert->plugin = format.createInstanceFromDescription (d, sampleRate, blockSize, error);
         if (insert->plugin == nullptr)
             return nullptr;
 
@@ -404,6 +665,9 @@ public:
     {
         std::vector<std::unique_ptr<Channel>> dead;
         std::unique_ptr<Insert> deadInserts[Channel::numInserts];
+        auto deadRuns = std::move (fxRuns); // destroyed after the lock is released
+        fxRuns.clear();
+        auto graveInserts = std::move (fxDead);
         {
             const juce::ScopedLock sl (lock);
             playing = false;
@@ -512,6 +776,20 @@ public:
         return longest;
     }
 
+    // --- preview: one stereo buffer played over the mix, outside the project (Reverse Reverb) ---
+
+    void playPreview (std::shared_ptr<const juce::AudioBuffer<float>> audio, double rate)
+    {
+        std::shared_ptr<const juce::AudioBuffer<float>> old; // freed after the lock is released
+        const juce::ScopedLock sl (lock);
+        old = std::move (previewAudio);
+        previewAudio = std::move (audio);
+        previewRate = rate;
+        previewPos = 0.0;
+    }
+
+    void stopPreview() { playPreview (nullptr, 44100.0); }
+
     // offline bounce: prepare() at the target rate first and keep the device callback detached
     void startOffline()
     {
@@ -520,7 +798,54 @@ public:
         inL = inR = nullptr;
         locate (0.0);
         resetLanes();
+        for (auto* c : order) prepareDelays (*c);
         playing = true;
+        for (int left = updateLatency(); left > 0; left -= blockSize) // drop the plug-ins' lead-in
+            render (juce::jmin (left, blockSize));
+    }
+
+    // true if a plug-in editor changed something since the last call (message thread)
+    bool takeEdited()
+    {
+        bool any = false;
+        auto check = [&any] (Channel& c)
+        {
+            for (auto& i : c.inserts)
+            {
+                if (i == nullptr) continue;
+                if (i->edited.exchange (false)) any = true;
+                if (auto* eq = dynamic_cast<ChannelEq*> (i->plugin.get()); eq != nullptr && eq->changed.exchange (false))
+                    any = true; // the built-in EQ has no parameters to listen to
+            }
+        };
+        for (auto* c : order) check (*c);
+        check (master);
+        return any;
+    }
+
+    // name of a plug-in that crashed since the last call, or empty (message thread)
+    juce::String takeCrashed()
+    {
+        auto check = [] (Channel& c) -> juce::String
+        {
+            for (auto& i : c.inserts)
+                if (i != nullptr && i->crashed && ! i->reported)
+                {
+                    i->reported = true;
+                    return c.name + ": " + i->plugin->getName();
+                }
+            return {};
+        };
+        for (auto* c : order)
+            if (auto s = check (*c); s.isNotEmpty()) return s;
+        for (auto& [id, r] : fxRuns)
+            for (auto& i : r->slots)
+                if (i != nullptr && i->crashed && ! i->reported)
+                {
+                    i->reported = true;
+                    return "Event FX: " + i->plugin->getName();
+                }
+        return check (master);
     }
 
     void renderOffline (juce::AudioBuffer<float>& dest, int n)
@@ -539,6 +864,10 @@ public:
         fx.setSize (maxPluginChannels, block);
         mix.setSize (2, block);
         temp.setSize (2, block);
+        delayed.setSize (2, block);
+        postRest.setSize (2, block);
+        postWet.setSize (2, block);
+        midi.ensureSize (4096);
         for (auto* c : order) prepareChannel (*c);
         prepareChannel (master);
     }
@@ -573,6 +902,8 @@ public:
             for (auto& s : c.sends)
                 c.lead = c.lead || (s.target != nullptr && s.target->lead);
         }
+
+        updateLatency();
 
         for (auto* c : order)
         {
@@ -617,14 +948,21 @@ public:
             {
                 for (auto& s : c->sends)
                     if (s.target != nullptr && s.pre == pre)
-                        addRamp (s.target->input, n, s.last,
+                    {
+                        // a pre send is tapped before the Post-Strip wait, so it waits that long here
+                        s.delay.run (temp, delayed, n, s.target->inLat - c->outLat + (pre ? postLatency (*c) : 0));
+                        addRamp (delayed, s.target->input, n, s.last,
                                  passes (s.target) && (audible || ! pre) ? s.gain.load() : 0.0f);
+                    }
             };
 
             sendAll (true);
             apply (*c, temp, n, audible);
+            playPost (*c, n, s0, audible); // Event FX set to Post-Strip
             sendAll (false);
-            addRamp (c->output != nullptr ? c->output->input : mix, n, c->outLast, passes (c->output) ? 1.0f : 0.0f);
+            c->delay.run (temp, delayed, n, (c->output != nullptr ? c->output->inLat : mixLat) - c->outLat);
+            addRamp (delayed, c->output != nullptr ? c->output->input : mix, n, c->outLast,
+                     passes (c->output) ? 1.0f : 0.0f);
         }
 
         if (playing)
@@ -648,8 +986,16 @@ public:
                                            const juce::AudioIODeviceCallbackContext&) override
     {
         const juce::ScopedNoDenormals noDenormals;
-        const juce::ScopedLock sl (lock);
         for (int o = 0; o < numOut; ++o) juce::FloatVectorOperations::clear (out[o], n);
+
+        // never sleeps on the lock: a short spin, then one silent block
+        juce::ScopedTryLock sl (lock);
+        for (int t = 0; ! sl.isLocked() && t < 2000; ++t)
+        {
+            juce::Thread::yield();
+            sl.retryLock();
+        }
+        if (! sl.isLocked()) return;
 
         for (int done = 0; done < n && mix.getNumSamples() > 0;)
         {
@@ -660,7 +1006,8 @@ public:
             const bool was = playing;
             const auto s0 = playSamples;
             render (k);
-            if (was && metronome) click (k, s0); // the click is for monitoring only, never bounced
+            if (was && metronome) click (k, s0 - latency); // the click is for monitoring only, never bounced
+            mixPreview (done, k);
 
             if (numOut == 1)
                 for (int s = 0; s < 2; ++s)
@@ -705,8 +1052,44 @@ private:
     void prepareChannel (Channel& c)
     {
         c.input.setSize (2, blockSize);
+        for (auto& clip : c.clips)
+            if (clip.run != nullptr) prepareRun (*clip.run);
         for (auto& i : c.inserts)
             if (i != nullptr) prepareInsert (*i);
+        prepareDelays (c);
+    }
+
+    static void prepareDelays (Channel& c)
+    {
+        c.delay.prepare();
+        c.postDelay.prepare();
+        for (auto& s : c.sends) s.delay.prepare();
+    }
+
+    static int insertLatency (const Channel& c)
+    {
+        int total = 0;
+        for (auto& i : c.inserts)
+            if (i != nullptr && i->plugin != nullptr && ! i->bypass && ! i->crashed)
+                total += i->plugin->getLatencySamples();
+        return total + postLatency (c);
+    }
+
+    // signal only flows forward, so one pass gives every channel's arrival time; returns the total
+    int updateLatency()
+    {
+        mixLat = 0;
+        for (auto* c : order) c->inLat = 0;
+        for (auto* c : order)
+        {
+            c->outLat = c->inLat + insertLatency (*c);
+            auto& to = c->output != nullptr ? c->output->inLat : mixLat;
+            to = juce::jmax (to, c->outLat);
+            for (auto& s : c->sends)
+                if (s.target != nullptr) s.target->inLat = juce::jmax (s.target->inLat, c->outLat);
+        }
+        latency = mixLat + insertLatency (master);
+        return latency;
     }
 
     void prepareInsert (Insert& i)
@@ -724,44 +1107,160 @@ private:
     }
 
     // adds temp to dest with a click-free gain change
-    void addRamp (juce::AudioBuffer<float>& dest, int n, float& last, float g)
+    static void addRamp (const juce::AudioBuffer<float>& src, juce::AudioBuffer<float>& dest, int n, float& last, float g)
     {
         for (int s = 0; s < 2; ++s)
-            dest.addFromWithRamp (s, 0, temp.getReadPointer (s), n, last, g);
+            dest.addFromWithRamp (s, 0, src.getReadPointer (s), n, last, g);
         last = g;
     }
 
-    // shortcut: nearest-neighbour-free linear resampling, no edge fades, overlapping regions simply add
+    // overlapping regions add; fades and crossfades are applied by mixClip
     void playClips (const Channel& c, int n, juce::int64 s0)
     {
-        float* out[2] { temp.getWritePointer (0), temp.getWritePointer (1) };
-
         for (auto& clip : c.clips)
         {
-            const auto& src = *clip.src;
-            const double startS = clip.start * sampleRate, lenS = clip.length * sampleRate;
-            const int i0 = (int) juce::jmax<juce::int64> (0, (juce::int64) std::floor (startS) - s0);
-            const int i1 = (int) juce::jmin<juce::int64> (n, (juce::int64) std::ceil (startS + lenS) - s0);
-            if (i0 >= i1) continue;
-
-            const double ratio = src.rate / sampleRate, base = clip.offset * src.rate;
-            const int len = src.audio.getNumSamples();
-            const float* in[2] { src.audio.getReadPointer (0), src.audio.getReadPointer (1) };
-
-            for (int i = i0; i < i1; ++i)
-            {
-                const double rel = (double) (s0 + i) - startS;
-                if (rel < 0.0 || rel >= lenS) continue;
-
-                const double sp = base + rel * ratio;
-                const int a = (int) sp;
-                if (a >= len) break;
-                const int b = juce::jmin (a + 1, len - 1);
-                const float f = (float) (sp - a);
-                for (int ch = 0; ch < 2; ++ch)
-                    out[ch][i] += in[ch][a] + f * (in[ch][b] - in[ch][a]);
-            }
+            if (clip.run == nullptr || clip.run->post) mixClip (clip, temp.getArrayOfWritePointers(), n, s0, sampleRate);
+            else playPre (clip, n, s0); // Pre-Strip: through its own chain first, then into the channel
         }
+    }
+
+    // --- Event FX, audio side ---
+
+    // the slowest Post-Strip chain on a channel: the rest of the channel waits that long, so everything stays in time
+    static int postLatency (const Channel& c)
+    {
+        int lat = 0;
+        for (auto& clip : c.clips)
+            if (clip.run != nullptr && clip.run->post) lat = juce::jmax (lat, clip.run->latency());
+        return lat;
+    }
+
+    void prepareRun (EventRuntime& r)
+    {
+        r.buf.setSize (2, blockSize);
+        r.trim.prepare();
+        for (auto& s : r.slots)
+            if (s != nullptr) prepareInsert (*s);
+        r.rate = sampleRate;
+        r.block = blockSize;
+        r.expect = -1;
+    }
+
+    // every region with a chain gets its own live chain: kept when it is its own and current, otherwise built from the setup
+    void resolveFx (std::vector<Clip>& clips)
+    {
+        for (auto& c : clips)
+        {
+            const auto it = fxRuns.find (c.id);
+            if (it == fxRuns.end())
+            {
+                if (c.run != nullptr) c.fx = snapshotFx (*c.run); // a copy or a split: starts as its source is now
+                c.run = buildRun (c.id, c.fx);
+                if (c.run != nullptr) fxRuns[c.id] = c.run;
+                continue;
+            }
+            c.run = it->second; // FX changes have no undo, so an old region list must not bring back old settings
+            c.fx = c.run->setup;
+            if (c.run->rate != sampleRate || c.run->block != blockSize) prepareRun (*c.run);
+        }
+    }
+
+    // whether a chain has to run in this block: while its input lasts, then for its tail (the plug-ins' own tail time,
+    // and after that until the output has been quiet for half a second; 30 s at most)
+    bool eventStep (EventRuntime& r, juce::int64 s0, int n, juce::int64 inStart, juce::int64 inEnd)
+    {
+        const bool contiguous = r.expect == s0;
+        if (s0 + n > inStart && s0 < inEnd)
+        {
+            if (! contiguous) r.restart(); // entered from outside: no old tail
+            r.quiet = 0;
+            return true;
+        }
+        if (! contiguous || s0 < inEnd) return false; // before the region, or the playhead jumped
+
+        const auto since = s0 - inEnd;
+        const auto tail = (juce::int64) (r.tailSeconds() * sampleRate);
+        return since < (juce::int64) (30.0 * sampleRate) && (since < tail || r.quiet < (juce::int64) (0.5 * sampleRate));
+    }
+
+    static void eventDone (EventRuntime& r, const juce::AudioBuffer<float>& out, juce::int64 s0, int n, juce::int64 inEnd)
+    {
+        r.expect = s0 + n;
+        if (s0 >= inEnd)
+            r.quiet = juce::jmax (out.getMagnitude (0, 0, n), out.getMagnitude (1, 0, n)) < 1.0e-4f ? r.quiet + n : 0;
+    }
+
+    // Pre-Strip: the region alone goes through its chain and is added to the channel before the inserts. the audio is read
+    // `lat` samples ahead, so what comes out of the chain lands exactly where the region is
+    void playPre (const Clip& clip, int n, juce::int64 s0)
+    {
+        if (clip.mute) return;
+        auto& r = *clip.run;
+        const int lat = r.latency();
+        const auto startS = (juce::int64) std::floor (clip.start * sampleRate) - lat,
+                   endS = (juce::int64) std::ceil (clip.end() * sampleRate) - lat;
+        const bool fresh = r.expect != s0;
+        if (! eventStep (r, s0, n, startS, endS) || r.buf.getNumSamples() < n) return;
+
+        if (fresh) // fill the plug-ins' latency first, or a region at the playhead would lose its start
+            for (int done = 0; done < lat; done += n)
+            {
+                const int k = juce::jmin (n, lat - done);
+                r.buf.clear();
+                mixClip (clip, r.buf.getArrayOfWritePointers(), k, s0 + done, sampleRate);
+                processChain (r.slots, EventRuntime::numSlots, r.buf, k);
+            }
+
+        r.buf.clear();
+        mixClip (clip, r.buf.getArrayOfWritePointers(), n, s0 + lat, sampleRate);
+        processChain (r.slots, EventRuntime::numSlots, r.buf, n);
+        for (int ch = 0; ch < 2; ++ch) temp.addFrom (ch, 0, r.buf, ch, 0, n);
+        eventDone (r, r.buf, s0, n, endS);
+    }
+
+    // Post-Strip: while the region lasts, the channel's signal after inserts and fader goes through the chain; outside it
+    // nothing is touched. the tail is added on top. regions that overlap each other are all processed from the same signal
+    void playPost (Channel& c, int n, juce::int64 s0, bool audible)
+    {
+        bool has = false;
+        for (auto& clip : c.clips) has = has || (clip.run != nullptr && clip.run->post);
+        if (! has) return;
+
+        const int lat = postLatency (c);
+        for (int ch = 0; ch < 2; ++ch) postRest.copyFrom (ch, 0, temp, ch, 0, n);
+        postWet.clear (0, n);
+
+        bool any = false;
+        if (playing)
+            for (auto& clip : c.clips)
+            {
+                if (clip.run == nullptr || ! clip.run->post || clip.mute) continue;
+                auto& r = *clip.run;
+                const auto startS = (juce::int64) std::floor (clip.start * sampleRate),
+                           endS = (juce::int64) std::ceil (clip.end() * sampleRate);
+                if (! eventStep (r, s0, n, startS, endS) || r.buf.getNumSamples() < n) continue;
+
+                r.buf.clear();
+                const int from = (int) juce::jmax<juce::int64> (0, startS - s0), to = (int) juce::jmin<juce::int64> (n, endS - s0);
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = from; i < to; ++i)
+                    {
+                        r.buf.setSample (ch, i, temp.getSample (ch, i));
+                        postRest.setSample (ch, i, 0.0f);
+                    }
+
+                processChain (r.slots, EventRuntime::numSlots, r.buf, n);
+                r.trim.run (r.buf, delayed, n, juce::jmax (0, lat - r.latency()));
+                eventDone (r, r.buf, s0, n, endS);
+                if (audible)
+                    for (int ch = 0; ch < 2; ++ch) postWet.addFrom (ch, 0, delayed, ch, 0, n);
+                any = true;
+            }
+
+        if (lat > 0) c.postDelay.run (postRest, temp, n, lat);
+        else for (int ch = 0; ch < 2; ++ch) temp.copyFrom (ch, 0, postRest, ch, 0, n);
+        if (any)
+            for (int ch = 0; ch < 2; ++ch) temp.addFrom (ch, 0, postWet, ch, 0, n);
     }
 
     void click (int n, juce::int64 s0)
@@ -808,7 +1307,7 @@ private:
         return slot != nullptr && k.param < slot->numTouched && slot->touched[(size_t) k.param];
     }
 
-    // shortcut: the written lane grows (and allocates) on the audio thread
+    // writes only into reserved room, so the audio thread never allocates
     void writePoint (AutoLane& l, double t, float v)
     {
         float lo, hi;
@@ -818,6 +1317,7 @@ private:
         // Write replaces what was there, from where this pass started up to now
         const double from = l.writing ? l.prevT : t - 1.0e-6;
         p.erase (std::remove_if (p.begin(), p.end(), [from, t] (const AutoPoint& q) { return q.t > from && q.t <= t; }), p.end());
+        if (p.capacity() - p.size() < 2) return; // lane full
 
         auto put = [&p] (double at, float value)
         {
@@ -878,25 +1378,34 @@ private:
         }
     }
 
-    // shortcut: no plugin delay compensation; add it before using lookahead plugins on some channels only
-    void process (Channel& c, juce::AudioBuffer<float>& b, int n)
+    void process (Channel& c, juce::AudioBuffer<float>& b, int n) { processChain (c.inserts, Channel::numInserts, b, n); }
+
+    // inserts in order; the dry signal goes on past one that crashed or is busy
+    void processChain (std::unique_ptr<Insert>* slots, int count, juce::AudioBuffer<float>& b, int n)
     {
-        for (auto& i : c.inserts)
+        for (int k = 0; k < count; ++k)
         {
-            if (i == nullptr || i->plugin == nullptr || i->bypass)
+            auto& i = slots[k];
+            if (i == nullptr || i->plugin == nullptr || i->bypass || i->crashed)
                 continue;
 
             auto& p = *i->plugin;
-            const juce::ScopedLock sl (p.getCallbackLock());
-            if (p.isSuspended())
+            const juce::ScopedTryLock sl (p.getCallbackLock());
+            if (! sl.isLocked() || p.isSuspended())
                 continue;
 
             fx.setSize (channelsFor (p), n, false, false, true); // no reallocation
             fx.clear();
             for (int s = 0; s < 2; ++s) fx.copyFrom (s, 0, b, s, 0, n);
 
-            p.processBlock (fx, midi);
+            const bool ran = processGuarded (p, fx, midi);
             midi.clear();
+            if (! ran || ! std::isfinite (fx.getRMSLevel (0, 0, n)))
+            {
+                i->crashed = true;
+                i->bypass = true;
+                continue; // the dry signal goes on
+            }
 
             b.copyFrom (0, 0, fx, 0, 0, n);
             b.copyFrom (1, 0, fx, p.getTotalNumOutputChannels() > 1 ? 1 : 0, 0, n);
@@ -918,13 +1427,32 @@ private:
     juce::AudioFormatManager formats;
     std::map<juce::String, std::weak_ptr<const Source>> sources;
     std::vector<Channel*> order;
-    juce::AudioBuffer<float> temp, fx;
+    juce::AudioBuffer<float> temp, fx, delayed, postRest, postWet;
+    int mixLat = 0;
     juce::MidiBuffer midi;
     int blockSize = 512, trackCount = 0, busCount = 0, clipCounter = 0;
     juce::CriticalSection lock;
     double sampleRate = 44100.0;
     juce::int64 playSamples = 0;
     const float *inL = nullptr, *inR = nullptr; // device input for the block being rendered
+    // adds the preview buffer into mix[0..n); the lock is held by the caller
+    void mixPreview (int, int n)
+    {
+        if (previewAudio == nullptr) return;
+        const auto& b = *previewAudio;
+        const int len = b.getNumSamples();
+        const double step = previewRate / sampleRate;
+        for (int i = 0; i < n && previewPos < (double) (len - 1); ++i, previewPos += step)
+        {
+            const int a = (int) previewPos;
+            const float f = (float) (previewPos - a);
+            for (int ch = 0; ch < 2; ++ch)
+                mix.addSample (ch, i, b.getSample (ch, a) + f * (b.getSample (ch, a + 1) - b.getSample (ch, a)));
+        }
+    }
+
+    std::shared_ptr<const juce::AudioBuffer<float>> previewAudio;
+    double previewRate = 44100.0, previewPos = 0.0;
     int clickAge = 1 << 30;
     double clickFreq = 1000.0;
 };
@@ -992,6 +1520,14 @@ inline bool engineSelfTest()
     e.setPoints (a, LaneKey(), { { 0.0, -6.0f }, { 100.0, -6.0f } }); // volume lane
     a.autoMode = autoRead;
     ok = ok && is (level (0), 0.5f * 0.50119f);
+
+    Delay d;
+    d.prepare();
+    juce::AudioBuffer<float> impulse (2, 8), late (2, 8);
+    impulse.clear();
+    impulse.setSample (0, 0, 1.0f);
+    d.run (impulse, late, 8, 3);
+    ok = ok && late.getSample (0, 3) == 1.0f && late.getSample (0, 0) == 0.0f;
 
     e.clear();
     return ok && e.tracks.empty() && e.buses.empty();

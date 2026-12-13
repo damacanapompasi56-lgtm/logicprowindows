@@ -3,9 +3,9 @@
 
 namespace theme
 {
-    inline const juce::Colour bg { 0xff14161b }, panel { 0xff20232b }, slot { 0xff2c303a },
-        text { 0xffd8dbe2 }, dim { 0xff7d8494 }, accent { 0xff2ec4a6 },
-        mute { 0xffe8833a }, solo { 0xffe6d34a }, rec { 0xffe5534b };
+    inline const juce::Colour bg { 0xff1b2027 }, panel { 0xff222933 }, slot { 0xff343e4c },
+        text { 0xffdde3ea }, dim { 0xff8591a0 }, accent { 0xfff0a030 }, signal { 0xff23877f },
+        mute { 0xff4fb8d8 }, solo { 0xfff0a030 }, rec { 0xffe0485a };
 }
 
 // undo history and the unsaved-changes flag; message thread only.
@@ -38,6 +38,16 @@ struct Doc
         const bool before = f.exchange (after);
         if (before != after)
             push ([p = &f, before] { *p = before; }, [p = &f, after] { *p = after; });
+    }
+
+    // sets a send target or an output and records it for undo
+    void route (Engine& e, Channel*& slot, Channel* target)
+    {
+        auto* before = slot;
+        if (before == target) return;
+        e.route (slot, target);
+        push ([p = &e, s = &slot, before] { p->route (*s, before); },
+              [p = &e, s = &slot, target] { p->route (*s, target); });
     }
 
     // replaces the region lists of one or more channels as a single undo step

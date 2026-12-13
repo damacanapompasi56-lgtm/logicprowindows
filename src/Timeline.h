@@ -1,5 +1,8 @@
 #pragma once
+#include <set>
 #include "Doc.h"
+#include "RevDialog.h"
+#include "EventFx.h"
 
 inline juce::Colour autoColour (int mode)
 {
@@ -22,14 +25,18 @@ inline void showAutoMenu (Engine& e, Doc& d, Channel& c, juce::Component& target
 }
 
 // the Tracks area: one row per track with its regions, an optional automation lane under each row.
-// click a region = select, drag = move, Ctrl-drag = copy, Cut tool = split, S = split at the playhead,
-// Del = delete, Ctrl+C / Ctrl+V / Ctrl+D = copy / paste at the playhead / duplicate.
+// regions: click = select (Shift adds, drag on empty space = box), drag = move, Ctrl-drag = copy, right-click = region menu.
+// Cut tool: press, drag to the spot (Shift = fine, Alt flips snap), release to cut.
+// keys: S split, J join, M mute, L loop, Del, Ctrl+A / C / V / D. all region editing lives in RegionOps.h.
 // lane: click = add a point, drag = move it, right-click = delete it, Shift-drag = draw a curve
 class Timeline : public juce::Component, public juce::FileDragAndDropTarget, private juce::ScrollBar::Listener
 {
 public:
     enum Tool { pointer, scissors };
     std::function<void (double)> onZoom; // pixels per second changed from inside (Ctrl+wheel)
+    std::function<void (int)> onSnap;    // the region menu picked a grid: item id of the snap box (1 = Off ... 6 = 1/32)
+
+    PluginLibrary* library = nullptr; // VST3 list for the Reverse Reverb window; set by the owner
 
     Timeline (Engine& e, Doc& d) : engine (e), doc (d), hbar (false), vbar (true)
     {
@@ -72,7 +79,7 @@ public:
     {
         drag = {};
         rows.clear();
-        selected = 0;
+        picked.clear();
         focus = nullptr;
     }
 
@@ -103,9 +110,7 @@ public:
             headers.addAndMakeVisible (r->header.get());
         }
 
-        Row* r = nullptr;
-        size_t i = 0;
-        if (! find (selected, r, i)) selected = 0;
+        prune();
         if (rowFor (focus) == nullptr) focus = rows.isEmpty() ? nullptr : rows[0]->ch;
 
         layoutRows();
@@ -148,26 +153,7 @@ public:
         }
     }
 
-    bool handleKey (const juce::KeyPress& k)
-    {
-        static constexpr int cmd = juce::ModifierKeys::commandModifier;
-
-        if (k == juce::KeyPress (juce::KeyPress::deleteKey) || k == juce::KeyPress (juce::KeyPress::backspaceKey))
-            deleteSelected();
-        else if (k == juce::KeyPress ('s'))
-            splitAtPlayhead();
-        else if (k == juce::KeyPress ('c', cmd, 0))
-            copySelected();
-        else if (k == juce::KeyPress ('v', cmd, 0))
-            pasteAtPlayhead();
-        else if (k == juce::KeyPress ('d', cmd, 0))
-            duplicateSelected();
-        else if (k == juce::KeyPress (juce::KeyPress::homeKey))
-            engine.locate (0.0);
-        else
-            return false;
-        return true;
-    }
+    bool handleKey (const juce::KeyPress& k);
 
     // asks for audio files and puts them on the selected track at the playhead
     void importDialog() { importAt (engine.position); }
@@ -213,98 +199,10 @@ public:
         }
     }
 
-    void mouseDown (const juce::MouseEvent& e) override
-    {
-        drag = {};
-        if (e.x < headW || e.x >= headW + areaW()) return;
-
-        if (e.y < rulerH)
-        {
-            drag.kind = Drag::ruler;
-            engine.locate (juce::jmax (0.0, tOf (e.x)));
-            repaint();
-            return;
-        }
-
-        if (e.y >= rulerH + areaH()) return;
-
-        auto* r = rowAtY (e.y);
-        if (r == nullptr)
-        {
-            selected = 0;
-            repaint();
-            return;
-        }
-
-        focus = r->ch;
-        if (r->open && e.y >= rulerH + r->y - scrollY + trackH)
-        {
-            laneDown (*r, e);
-            return;
-        }
-
-        const Clip* c = clipAt (*r, e.x);
-        if (c != nullptr) selected = c->id;
-        else if (! e.mods.isPopupMenu()) selected = 0;
-
-        if (e.mods.isPopupMenu())
-        {
-            showMenu (c != nullptr, juce::jmax (0.0, snap (tOf (e.x))));
-            repaint();
-            return;
-        }
-
-        if (c == nullptr) { repaint(); return; }
-
-        if (tool == scissors)
-        {
-            splitAt (*r, c->id, snap (tOf (e.x)));
-            return;
-        }
-
-        drag.kind = Drag::clip;
-        drag.id = c->id;
-        drag.from = drag.to = r;
-        drag.grab = tOf (e.x) - c->start;
-        drag.start = c->start;
-        drag.copy = e.mods.isCommandDown();
-        drag.downX = e.x;
-        drag.downY = e.y;
-        repaint();
-    }
-
-    void mouseDrag (const juce::MouseEvent& e) override
-    {
-        switch (drag.kind)
-        {
-            case Drag::ruler:
-                engine.locate (juce::jmax (0.0, tOf (e.x)));
-                break;
-
-            case Drag::clip:
-                if (! drag.moved && std::abs (e.x - drag.downX) + std::abs (e.y - drag.downY) < 4) break;
-                drag.moved = true;
-                drag.start = juce::jmax (0.0, snap (tOf (e.x) - drag.grab));
-                if (auto* r = rowAtY (juce::jlimit (rulerH, rulerH + areaH() - 1, e.y))) drag.to = r;
-                repaint();
-                break;
-
-            case Drag::point:
-                pointDrag (e);
-                break;
-
-            default:
-                break;
-        }
-    }
-
-    void mouseUp (const juce::MouseEvent&) override
-    {
-        if (drag.kind == Drag::clip && drag.moved) commitMove();
-        else if (drag.kind == Drag::point) commitPoints();
-        drag = {};
-        repaint();
-    }
+    void mouseDown (const juce::MouseEvent& e) override;
+    void mouseDoubleClick (const juce::MouseEvent& e) override; // on a Reverse Reverb region: its settings again
+    void mouseDrag (const juce::MouseEvent& e) override;
+    void mouseUp (const juce::MouseEvent& e) override;
 
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
     {
@@ -449,11 +347,13 @@ private:
 
     struct Drag
     {
-        enum Kind { none, ruler, clip, point } kind = none;
+        enum Kind { none, ruler, clip, cutting, boxing, point } kind = none;
         Row *from = nullptr, *to = nullptr;
         int id = 0, downX = 0, downY = 0, index = -1;
-        double grab = 0.0, start = 0.0, lastT = 0.0;
+        double grab = 0.0, start = 0.0, lastT = 0.0; // start: where the dragged region or the cut line is
         bool copy = false, moved = false, freehand = false;
+        std::set<int> kept;                          // boxing: what was selected before the box
+        juce::Rectangle<int> box;
     };
 
     // --- geometry ---
@@ -470,11 +370,7 @@ private:
         return 60.0 / engine.bpm * 4.0 / snapDiv;
     }
 
-    double snap (double t) const
-    {
-        const double s = snapStep();
-        return s > 0.0 ? std::round (t / s) * s : t;
-    }
+    double snap (double t) const { return snapped (t, juce::ModifierKeys()); }
 
     Row* rowFor (Channel* c)
     {
@@ -516,7 +412,7 @@ private:
 
     juce::Rectangle<int> clipRect (int top, const Clip& c) const
     {
-        return { xOf (c.start), top + 3, juce::jmax (2, (int) std::lround (c.length * pps)), trackH - 7 };
+        return { xOf (c.start), top + 3, juce::jmax (2, (int) std::lround (c.total() * pps)), trackH - 7 };
     }
 
     juce::Rectangle<int> laneBox (const Row& r) const
@@ -732,137 +628,65 @@ private:
         reloadPoints();
     }
 
-    // --- regions ---
+    // --- regions: implemented in RegionOps.h, every change is one undo step ---
 
-    void commit (Row& r, std::vector<Clip> list)
-    {
-        Doc::Lists lists;
-        lists.emplace_back (r.ch, std::move (list));
-        doc.setClipLists (engine, std::move (lists));
-        reloadClips();
-    }
+    bool chosen (const Clip& c) const;
+    std::vector<Clip> selection (bool unlockedOnly) const;
+    void prune();
+    double gridStep() const;
+    bool snapping (juce::ModifierKeys m) const;
+    double snapped (double t, juce::ModifierKeys m) const;
+    void change (const std::function<bool (size_t, std::vector<Clip>&)>& f);
+    void edit (const std::function<void (Clip&)>& f);
 
-    void commitMove()
-    {
-        auto* from = drag.from;
-        auto* to = drag.to;
-        auto src = from->clips;
-        auto it = std::find_if (src.begin(), src.end(), [id = drag.id] (const Clip& c) { return c.id == id; });
-        if (it == src.end()) return;
-        if (! drag.copy && from == to && std::abs (drag.start - it->start) < 1.0e-9) return;
+    bool cutAt (std::vector<Clip>& list, int id, double t);
+    void splitSelected (double t);
+    void joinSelected();
+    void deleteSelected();
+    void copySelected();
+    void pasteAtPlayhead();
+    void duplicateSelected();
+    void setLock (bool on);
+    void setLoop (bool on);
 
-        Clip moved = *it;
-        moved.start = drag.start;
-        int newId = drag.id;
+    static Clip dry (Clip c);
+    void reverseSelected();
+    void normaliseSelected();
+    void setStretch (Clip& c, double to);
+    void crossfadeSelected();
+    void writeFailed();
+    void renderSelected (bool everything);
 
-        Doc::Lists lists;
-        if (drag.copy)
-        {
-            moved.id = newId = engine.nextId();
-            auto list = to->clips;
-            list.push_back (moved);
-            lists.emplace_back (to->ch, std::move (list));
-        }
-        else if (from == to)
-        {
-            *it = moved;
-            lists.emplace_back (from->ch, std::move (src));
-        }
-        else
-        {
-            src.erase (it);
-            auto list = to->clips;
-            list.push_back (moved);
-            lists.emplace_back (from->ch, std::move (src));
-            lists.emplace_back (to->ch, std::move (list));
-        }
+    void snapSelected();
+    void fitToBar();
+    void quantiseSelected (int division);
 
-        doc.setClipLists (engine, std::move (lists));
-        reloadClips();
-        selected = newId;
-        focus = to->ch;
-    }
+    void ask (const juce::String& title, const std::function<void (juce::AlertWindow&)>& build,
+              std::function<void (juce::AlertWindow&)> apply);
+    void renameDialog();
+    void gainDialog();
+    void fadeDialog();
+    void transposeDialog();
+    void stretchDialog();
+    void tempoDialog();
+    void showMenu (bool onClip, double cursor);
 
-    void splitAt (Row& r, int id, double t)
-    {
-        auto list = r.clips;
-        if (splitClip (list, id, t, engine.nextId())) commit (r, std::move (list));
-    }
+    // Event FX (EventFx.h): the window of one region's chain, and the badge on the region
+    void openEventFx (int id);
+    static juce::Rectangle<int> fxBadge (juce::Rectangle<int> rc) { return { rc.getRight() - 24, rc.getBottom() - 16, 20, 13 }; }
 
-    void splitAtPlayhead()
-    {
-        Row* r = nullptr;
-        size_t i = 0;
-        if (find (selected, r, i)) splitAt (*r, selected, engine.position);
-    }
+    // Reverse Reverb: implemented in ReverseOps.h
+    const RevSetup* revOf (const Clip& c) const;
+    void openReverse (const Clip& c);
+    void applyReverse (const RevParams& p, const Clip& origin, int existingId, int targetRow);
 
-    void deleteSelected()
-    {
-        Row* r = nullptr;
-        size_t i = 0;
-        if (! find (selected, r, i)) return;
-
-        auto list = r->clips;
-        list.erase (list.begin() + (std::ptrdiff_t) i);
-        selected = 0;
-        commit (*r, std::move (list));
-    }
-
-    void copySelected()
-    {
-        Row* r = nullptr;
-        size_t i = 0;
-        if (! find (selected, r, i)) return;
-        clipboard = r->clips[i];
-        hasClip = true;
-    }
-
-    void pasteAtPlayhead()
-    {
-        auto* r = rowFor (focus);
-        if (! hasClip || r == nullptr) return;
-
-        auto clip = clipboard;
-        clip.id = engine.nextId();
-        clip.start = engine.position;
-        auto list = r->clips;
-        list.push_back (clip);
-        selected = clip.id;
-        commit (*r, std::move (list));
-    }
-
-    void duplicateSelected()
-    {
-        Row* r = nullptr;
-        size_t i = 0;
-        if (! find (selected, r, i)) return;
-
-        auto clip = r->clips[i];
-        clip.id = engine.nextId();
-        clip.start = clip.end();
-        auto list = r->clips;
-        list.push_back (clip);
-        selected = clip.id;
-        commit (*r, std::move (list));
-    }
-
-    void showMenu (bool onClip, double at)
-    {
-        juce::PopupMenu m;
-        if (onClip)
-        {
-            m.addItem ("Split at Playhead (S)", [this] { splitAtPlayhead(); });
-            m.addItem ("Copy (Ctrl+C)", [this] { copySelected(); });
-            m.addItem ("Duplicate (Ctrl+D)", [this] { duplicateSelected(); });
-            m.addItem ("Delete (Del)", [this] { deleteSelected(); });
-        }
-        else
-        {
-            m.addItem ("Import Audio Here...", [this, at] { importAt (at); });
-            m.addItem ("Paste at Playhead (Ctrl+V)", hasClip, false, [this] { pasteAtPlayhead(); });
-        }
-        m.showMenuAsync (juce::PopupMenu::Options());
-    }
+    void cutDrag (const juce::MouseEvent& e);
+    void commitMove();
+    void paintTracks (juce::Graphics& g);
+    void paintCut (juce::Graphics& g, const Clip& c, int top) const;
+    void paintClip (juce::Graphics& g, const Channel& ch, const Clip& c, juce::Rectangle<int> rc,
+                    juce::Rectangle<int> cb, bool sel, float alpha) const;
+    void drawWave (juce::Graphics& g, const Clip& c, juce::Rectangle<int> rc, juce::Rectangle<int> cb, float alpha) const;
 
     void importAt (double at)
     {
@@ -929,95 +753,6 @@ private:
         }
     }
 
-    void paintTracks (juce::Graphics& g)
-    {
-        const auto cb = g.getClipBounds();
-
-        for (auto* r : rows)
-        {
-            const int top = rulerH + r->y - scrollY;
-            if (top >= cb.getBottom() || top + r->h <= cb.getY()) continue;
-            g.setColour (theme::panel.withAlpha (0.45f));
-            g.fillRect (headW, top, areaW(), trackH - 1);
-        }
-
-        drawGrid (g, cb, false);
-
-        for (auto* r : rows)
-        {
-            const int top = rulerH + r->y - scrollY;
-            if (top >= cb.getBottom() || top + r->h <= cb.getY()) continue;
-
-            for (auto& c : r->clips)
-            {
-                const bool ghost = drag.kind == Drag::clip && drag.moved && ! drag.copy && c.id == drag.id;
-                const auto rc = clipRect (top, c);
-                if (rc.intersects (cb)) paintClip (g, *r->ch, c, rc, cb, c.id == selected, ghost ? 0.35f : 1.0f);
-            }
-
-            if (r->open) paintLane (g, *r, cb);
-        }
-
-        if (drag.kind == Drag::clip && drag.moved && drag.to != nullptr)
-        {
-            Row* from = nullptr;
-            size_t i = 0;
-            if (find (drag.id, from, i))
-            {
-                Clip c = from->clips[i];
-                c.start = drag.start;
-                paintClip (g, *drag.to->ch, c, clipRect (rulerH + drag.to->y - scrollY, c), cb, true, 0.8f);
-            }
-        }
-    }
-
-    void paintClip (juce::Graphics& g, const Channel& ch, const Clip& c, juce::Rectangle<int> rc,
-                    juce::Rectangle<int> cb, bool sel, float alpha) const
-    {
-        g.setColour (ch.colour.withAlpha ((sel ? 0.55f : 0.35f) * alpha));
-        g.fillRoundedRectangle (rc.toFloat(), 4.0f);
-        drawWave (g, c, rc, cb, alpha);
-
-        g.setColour (sel ? juce::Colours::white.withAlpha (alpha) : ch.colour.withAlpha (0.9f * alpha));
-        g.drawRoundedRectangle (rc.toFloat().reduced (0.5f), 4.0f, sel ? 2.0f : 1.0f);
-
-        g.setColour (theme::text.withAlpha (alpha));
-        g.setFont (juce::Font (juce::FontOptions (11.0f)));
-        g.drawText (c.src->name, rc.reduced (5, 2).removeFromTop (14), juce::Justification::topLeft, true);
-    }
-
-    // shortcut: about 24 samples per pixel column are looked at, so the peaks are approximate
-    void drawWave (juce::Graphics& g, const Clip& c, juce::Rectangle<int> rc, juce::Rectangle<int> cb, float alpha) const
-    {
-        const auto& a = c.src->audio;
-        const int len = a.getNumSamples();
-        if (len < 2) return;
-
-        const float* l = a.getReadPointer (0);
-        const float* r = a.getReadPointer (1);
-        const auto wave = rc.withTrimmedTop (14).reduced (0, 2);
-        const float mid = (float) wave.getCentreY(), half = (float) wave.getHeight() * 0.5f;
-        const int x0 = juce::jmax (rc.getX(), cb.getX()), x1 = juce::jmin (rc.getRight(), cb.getRight());
-
-        g.setColour (juce::Colours::white.withAlpha (0.55f * alpha));
-        for (int x = x0; x < x1; ++x)
-        {
-            const double s0 = (c.offset + (double) (x - rc.getX()) / pps) * c.src->rate;
-            const double s1 = (c.offset + (double) (x + 1 - rc.getX()) / pps) * c.src->rate;
-            const int i0 = (int) juce::jlimit (0.0, (double) (len - 1), s0);
-            const int i1 = (int) juce::jlimit ((double) (i0 + 1), (double) len, std::ceil (s1));
-            const int step = juce::jmax (1, (i1 - i0) / 24);
-
-            float lo = 0.0f, hi = 0.0f;
-            for (int i = i0; i < i1; i += step)
-            {
-                lo = juce::jmin (lo, l[i], r[i]);
-                hi = juce::jmax (hi, l[i], r[i]);
-            }
-            g.fillRect ((float) x, mid - hi * half, 1.0f, juce::jmax (1.0f, (hi - lo) * half));
-        }
-    }
-
     void paintLane (juce::Graphics& g, const Row& r, juce::Rectangle<int> cb) const
     {
         const auto box = laneBox (r);
@@ -1063,9 +798,12 @@ private:
     Drag drag;
     Tool tool = pointer;
     double pps = 80.0, viewStart = 0.0;
-    int snapDiv = 4, scrollY = 0, contentH = 0, selected = 0, lastPlayX = -1000;
-    Channel* focus = nullptr; // the track that import and paste go to
-    Clip clipboard;
-    bool hasClip = false;
+    int snapDiv = 4, scrollY = 0, contentH = 0, lastPlayX = -1000;
+    Channel* focus = nullptr;                          // the track that import and paste go to
+    std::set<int> picked;                              // selected region ids
+    std::vector<std::pair<int, Clip>> clipboard;       // (track offset from the first one, region at time 0 = first start)
     std::unique_ptr<juce::FileChooser> chooser;
 };
+
+#include "RegionOps.h"
+#include "ReverseOps.h"
