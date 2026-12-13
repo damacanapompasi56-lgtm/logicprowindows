@@ -1,0 +1,103 @@
+#pragma once
+#include "Engine.h"
+
+namespace theme
+{
+    inline const juce::Colour bg { 0xff14161b }, panel { 0xff20232b }, slot { 0xff2c303a },
+        text { 0xffd8dbe2 }, dim { 0xff7d8494 }, accent { 0xff2ec4a6 },
+        mute { 0xffe8833a }, solo { 0xffe6d34a }, rec { 0xffe5534b };
+}
+
+// undo history and the unsaved-changes flag; message thread only.
+// steps point at channels, so clear() before a channel is deleted or replaced
+struct Doc
+{
+    using Fn = std::function<void()>;
+    using Lists = std::vector<std::pair<Channel*, std::vector<Clip>>>;
+    struct Step { Fn undo, redo; };
+
+    std::vector<Step> done, undone;
+    bool dirty = false;
+
+    void push (Fn undo, Fn redo)
+    {
+        done.push_back (Step { std::move (undo), std::move (redo) });
+        if (done.size() > 200) done.erase (done.begin());
+        undone.clear();
+        dirty = true;
+    }
+
+    void touch() { dirty = true; } // a change that has no undo
+    void clear() { done.clear(); undone.clear(); }
+    bool undo() { return step (done, undone, true); }
+    bool redo() { return step (undone, done, false); }
+
+    // sets a switch and records it for undo
+    void flag (std::atomic<bool>& f, bool after)
+    {
+        const bool before = f.exchange (after);
+        if (before != after)
+            push ([p = &f, before] { *p = before; }, [p = &f, after] { *p = after; });
+    }
+
+    // replaces the region lists of one or more channels as a single undo step
+    void setClipLists (Engine& e, Lists next)
+    {
+        Lists prev;
+        for (auto& n : next) prev.emplace_back (n.first, e.getClips (*n.first));
+        for (auto& n : next) e.setClips (*n.first, n.second);
+
+        auto restore = [p = &e] (Lists lists) { return [p, lists] { for (auto& x : lists) p->setClips (*x.first, x.second); }; };
+        push (restore (std::move (prev)), restore (std::move (next)));
+    }
+
+    // replaces the points of one automation lane (creating it) as a single undo step
+    void setLane (Engine& e, Channel& c, const LaneKey& k, std::vector<AutoPoint> next, const juce::String& name = {})
+    {
+        auto prev = e.getPoints (c, k);
+        e.setPoints (c, k, next, name);
+        push ([p = &e, ch = &c, k, prev] { p->setPoints (*ch, k, prev); },
+              [p = &e, ch = &c, k, next] { p->setPoints (*ch, k, next); });
+    }
+
+    // the old insert stays alive in the history, so undo can bring it back
+    void replaceInsert (Engine& e, Channel& c, int i, std::unique_ptr<Insert> next)
+    {
+        auto held = std::make_shared<std::unique_ptr<Insert>> (e.exchange (c, i, std::move (next)));
+        auto flip = [p = &e, ch = &c, i, held] { p->swapInsert (*ch, i, *held); };
+        push (flip, flip);
+    }
+
+private:
+    bool step (std::vector<Step>& from, std::vector<Step>& to, bool back)
+    {
+        if (from.empty()) return false;
+        auto s = std::move (from.back());
+        from.pop_back();
+        (back ? s.undo : s.redo)();
+        to.push_back (std::move (s));
+        dirty = true;
+        return true;
+    }
+};
+
+// puts an audio file on a channel as a new region at `at` seconds (one undo step);
+// returns its length in seconds, or -1 after telling the person it could not be read
+inline double importClip (Engine& e, Doc& d, Channel& c, const juce::File& file, double at)
+{
+    auto src = e.readSource (file);
+    if (src == nullptr)
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Load failed", file.getFileName());
+        return -1.0;
+    }
+
+    auto clip = e.makeClip (src, at);
+    auto list = e.getClips (c);
+    list.push_back (clip);
+
+    Doc::Lists lists;
+    lists.emplace_back (&c, std::move (list));
+    d.setClipLists (e, std::move (lists));
+    return clip.length;
+}
