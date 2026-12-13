@@ -410,6 +410,7 @@ inline void Timeline::quantiseSelected (int division)
 {
     const double step = 60.0 / engine.bpm * 4.0 / division, pre = 0.005, fade = 0.003;
     std::set<int> made;
+    const std::function<int()> newId = [this] { return engine.nextId(); }; // outside the lambda below: MSVC rejects it there
     change ([&] (size_t, std::vector<Clip>& list)
     {
         std::vector<int> ids;
@@ -418,7 +419,7 @@ inline void Timeline::quantiseSelected (int division)
 
         bool any = false;
         for (int id : ids)
-            for (int part : flattenLoop (list, id, [this] { return engine.nextId(); }))
+            for (int part : flattenLoop (list, id, newId))
             {
                 const auto it = std::find_if (list.begin(), list.end(), [part] (const Clip& c) { return c.id == part; });
                 const Clip c = *it;
@@ -439,7 +440,7 @@ inline void Timeline::quantiseSelected (int division)
                 {
                     const bool last = i + 1 == cuts.size();
                     Clip s = c;
-                    s.id = i == 0 ? c.id : engine.nextId();
+                    s.id = i == 0 ? c.id : newId();
                     s.offset = c.offset + cuts[i];
                     s.length = (last ? c.length : cuts[i + 1]) - cuts[i];
                     double shift = 0.0;
