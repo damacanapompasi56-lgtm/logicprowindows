@@ -818,7 +818,7 @@ private:
             return;
         }
 
-        const auto* device = devices.getCurrentAudioDevice();
+        auto* device = devices.getCurrentAudioDevice();
         const double deviceRate = device != nullptr ? device->getCurrentSampleRate() : 48000.0;
         int rateIndex = 1;
         for (int i = 0; i < 4; ++i)
@@ -1003,7 +1003,7 @@ private:
         const auto takes = engine.endRecord();
 
         // what was recorded arrived late by the device latency, so the regions move earlier by that much
-        const auto* device = devices.getCurrentAudioDevice();
+        auto* device = devices.getCurrentAudioDevice();
         const double lag = device != nullptr ? (device->getInputLatencyInSamples() + device->getOutputLatencyInSamples())
                                                    / device->getCurrentSampleRate()
                                              : 0.0;
