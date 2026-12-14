@@ -1,11 +1,13 @@
 #pragma once
 #include "Doc.h"
+#include "PluginPicker.h"
+#include "Widgets.h"
 #include <map>
 
 inline juce::File appFile (const juce::String& name)
 {
     return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
-               .getChildFile ("MixDesk").getChildFile (name);
+               .getChildFile (APP_NAME).getChildFile (name);
 }
 
 // runs in a child process, so a crashing plugin only takes down that process
@@ -21,8 +23,11 @@ inline void scanChild (const juce::String& plugin, const juce::File& out)
 }
 
 // the plug-in list is cached in plugins.xml with the size and date of every file; a scan only looks at new or changed
-// files, 4 to 8 at a time, each in its own child process (10 s limit). a file that crashes or hangs is blacklisted
-// (cached as bad) until it changes or "Rescan" is pressed. the list stays usable while the scan runs
+// files, 4 to 8 at a time, each in its own child process. a file that crashes or hangs is blacklisted (cached as bad)
+// until it changes or "Rescan" is pressed. the list stays usable while the scan runs.
+// shell plug-ins (Waves' WaveShell and the like) hold hundreds of plug-ins in one file: VST3 has no way to list them
+// without opening every one, which takes minutes, so such files get a long time limit (30 min, 60 s for the rest)
+// and every plug-in inside is listed on its own
 class PluginLibrary : private juce::Timer
 {
 public:
@@ -39,18 +44,59 @@ public:
 
     bool scanning() const { return scanner != nullptr; }
 
+    // what the scan is doing now, for the status bar and the Settings page ("12 / 140 - WaveShell1-VST3 ...")
+    juce::String scanStatus() const
+    {
+        if (scanner == nullptr) return {};
+        juce::StringArray names;
+        {
+            const juce::ScopedLock sl (scanner->lock);
+            names = scanner->current;
+        }
+        juce::String s = juce::String (scanner->finished.load()) + " / " + juce::String (scanner->total.load());
+        if (! names.isEmpty())
+        {
+            s << "  " << juce::File (names[0]).getFileNameWithoutExtension();
+            if (names.size() > 1) s << " +" << (names.size() - 1);
+            for (auto& n : names)
+                if (isShell (n)) { s << tr (" (shell: uzun sürebilir)"); break; }
+        }
+        return s;
+    }
+
+    const juce::StringArray& getFolders() const { return folders; }
+
+    void removeFolder (const juce::String& f)
+    {
+        folders.removeString (f);
+        save();
+        scan();
+    }
+
+    static bool isShell (const juce::String& path)
+    {
+        const auto name = juce::File (path).getFileName();
+        return name.containsIgnoreCase ("shell") || name.containsIgnoreCase ("waves");
+    }
+
+    static constexpr int scanVersion = 2; // bump: files blacklisted by an older scanner are tried again
+
     void load()
     {
         if (const auto xml = juce::parseXML (appFile ("plugins.xml")))
         {
+            const bool current = xml->getIntAttribute ("scanVersion") >= scanVersion;
             if (auto* known = xml->getChildByName ("KNOWNPLUGINS"))
                 list.recreateFromXml (*known);
             for (auto* e : xml->getChildWithTagNameIterator ("folder"))
                 folders.add (e->getStringAttribute ("path"));
             for (auto* e : xml->getChildWithTagNameIterator ("file"))
+            {
+                const bool bad = e->getBoolAttribute ("bad");
+                if (bad && ! current) continue; // an older scanner gave up on it (shells timed out): try again
                 cache[e->getStringAttribute ("path")] = { e->getStringAttribute ("size").getLargeIntValue(),
-                                                          e->getStringAttribute ("time").getLargeIntValue(),
-                                                          e->getBoolAttribute ("bad") };
+                                                          e->getStringAttribute ("time").getLargeIntValue(), bad };
+            }
         }
         scan(); // in the background; the window does not wait for it
     }
@@ -85,6 +131,7 @@ private:
     void save()
     {
         juce::XmlElement xml ("plugins");
+        xml.setAttribute ("scanVersion", scanVersion);
         if (auto known = list.createXml()) xml.addChildElement (known.release());
         for (auto& f : folders) xml.createNewChildElement ("folder")->setAttribute ("path", f);
         for (auto& [path, e] : cache)
@@ -207,9 +254,13 @@ private:
                     todo.push_back (std::move (job)); // new or changed; the rest comes from the cache
             }
 
+            // shells first: they take longest, the rest is scanned alongside
+            std::stable_partition (todo.begin(), todo.end(), [] (const std::unique_ptr<Job>& j) { return isShell (j->path); });
+
             const auto exe = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName();
             const size_t workers = (size_t) juce::jlimit (4, 8, juce::SystemStats::getNumCpus());
             const size_t total = todo.size();
+            this->total = (int) total;
             size_t next = 0, finished = 0;
 
             while ((next < total || ! running.empty()) && ! threadShouldExit())
@@ -222,13 +273,14 @@ private:
                     j->launched = j->child.start (juce::StringArray { exe, "--scan", j->path,
                                                                       j->temp->getFile().getFullPathName() }, 0);
                     running.push_back (std::move (j));
+                    publishCurrent (running);
                 }
 
                 for (size_t i = 0; i < running.size();)
                 {
                     auto& j = *running[i];
                     const bool alive = j.launched && j.child.isRunning();
-                    const bool late = juce::Time::getMillisecondCounter() - j.started > timeoutMs;
+                    const bool late = juce::Time::getMillisecondCounter() - j.started > (isShell (j.path) ? shellTimeoutMs : timeoutMs);
                     if (alive && ! late) { ++i; continue; }
                     if (alive) j.child.kill(); // no answer in 10 s: skip it
 
@@ -252,6 +304,8 @@ private:
                         results.push_back (std::move (r));
                     }
                     progress = (double) ++finished / (double) total;
+                    this->finished = (int) finished;
+                    publishCurrent (running);
                 }
 
                 wait (20);
@@ -262,8 +316,19 @@ private:
             done = true;
         }
 
-        static constexpr juce::uint32 timeoutMs = 10000;
+        template <typename Jobs>
+        void publishCurrent (const Jobs& running)
+        {
+            juce::StringArray names;
+            for (auto& j : running) names.add (j->path);
+            const juce::ScopedLock sl (lock);
+            current = names;
+        }
 
+        static constexpr juce::uint32 timeoutMs = 60000, shellTimeoutMs = 30 * 60000;
+
+        std::atomic<int> total { 0 }, finished { 0 };
+        juce::StringArray current; // files being scanned now (under lock)
         juce::CriticalSection lock;
         std::vector<Result> results; // finished files, taken by the message thread
         std::atomic<double> progress { 0.0 };
@@ -281,14 +346,30 @@ private:
     std::unique_ptr<Scanner> scanner; // last: its thread stops before anything it uses goes away
 };
 
-// Logic-style dark header (close, link, bypass, preset arrows) above the plug-in's own editor
+// opens the plug-in chooser under `target`; onPick gets the chosen type, onRemove empties the slot
+inline void showPluginPicker (PluginLibrary& lib, juce::Component& target, bool canRemove, bool instruments,
+                              PluginPicker::Pick onPick, std::function<void()> onRemove)
+{
+    PluginPicker::Source src;
+    src.types = [&lib] { return lib.list.getTypes(); };
+    src.progress = [&lib] { return lib.scanning() ? lib.progress : 1.0; };
+    src.rescan = [&lib] { lib.scan (true); };
+    src.addFolder = [&lib] { lib.addFolder(); };
+    auto picker = std::make_unique<PluginPicker> (std::move (src), canRemove, instruments, std::move (onPick), std::move (onRemove));
+    juce::CallOutBox::launchAsynchronously (std::move (picker), target.getScreenBounds(), nullptr);
+}
+
+// the title bar above every plug-in's own editor (also the Channel EQ): close, power (bypass), automation mode,
+// preset arrows and menu, link. drag the bar to move the window
 struct PluginFrame : juce::Component, private juce::Timer
 {
-    static constexpr int headerH = 56;
+    static constexpr int headerH = 34;
 
-    PluginFrame (Insert& i, Doc& d, juce::AudioProcessorEditor* e) : insert (i), doc (d), editor (e)
+    PluginFrame (Insert& i, Doc& d, juce::AudioProcessorEditor* e, Engine* eng, Channel* ch)
+        : insert (i), doc (d), editor (e)
     {
         close.onClick = [this] { getTopLevelComponent()->setVisible (false); };
+        bypass.setClickingTogglesState (false);
         bypass.onClick = [this]
         {
             auto flip = [p = &insert] { p->bypass = ! p->bypass; };
@@ -300,12 +381,20 @@ struct PluginFrame : juce::Component, private juce::Timer
         next.onClick = [this] { select (insert.plugin->getCurrentProgram() + 1); };
         preset.onClick = [this] { showPresets(); };
         link.setClickingTogglesState (true);
-        link.setTooltip ("Link: the next plug-in opens in this window's place");
-        bypass.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffe8a020));
-        link.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff2f78d6));
+        link.setTooltip (tr ("Link: bir sonraki plug-in bu pencerenin yerinde açılır"));
+        bypass.setTooltip ("Bypass");
+        close.setTooltip ("Kapat");
+        preset.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff1b1f25));
+        preset.setColour (juce::TextButton::textColourOffId, theme::text);
 
-        for (auto* b : { &close, &bypass, &prev, &preset, &next, &link })
+        for (auto* b : std::initializer_list<juce::Component*> { &close, &bypass, &prev, &preset, &next, &link })
             addAndMakeVisible (b);
+        for (auto* b : { &close, &bypass, &prev, &next, &link }) b->setFlat (true);
+        if (eng != nullptr && ch != nullptr)
+        {
+            autoBtn = std::make_unique<AutoButton> (*eng, doc, *ch);
+            addAndMakeVisible (*autoBtn);
+        }
         addAndMakeVisible (*editor);
         refresh();
         fit();
@@ -317,32 +406,36 @@ struct PluginFrame : juce::Component, private juce::Timer
 
     void paint (juce::Graphics& g) override
     {
-        g.fillAll (juce::Colour (0xff262626));
-        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff3a3a3a), 0.0f, 0.0f,
-                                                 juce::Colour (0xff2c2c2c), 0.0f, (float) headerH, false));
+        g.fillAll (juce::Colour (0xff1d2127));
+        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff353b44), 0.0f, 0.0f,
+                                                 juce::Colour (0xff262b32), 0.0f, (float) headerH, false));
         g.fillRect (0, 0, getWidth(), headerH);
-        g.setColour (juce::Colour (0xff141414));
+        g.setColour (juce::Colours::white.withAlpha (0.07f));
+        g.fillRect (0, 0, getWidth(), 1);
+        g.setColour (juce::Colour (0xff0b0d10));
         g.fillRect (0, headerH - 1, getWidth(), 1);
-        g.setColour (juce::Colour (0xffd2d2d2));
-        g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
-        g.drawText (getTopLevelComponent()->getName(), 56, 0, getWidth() - 112, 24, juce::Justification::centred);
+        g.setColour (theme::text);
+        g.setFont (Fonts::semibold (12.0f));
+        const auto title = getTopLevelComponent()->getName();
+        g.drawText (title, titleArea, juce::Justification::centredLeft, true);
     }
 
     void resized() override
     {
         auto r = getLocalBounds();
-        auto head = r.removeFromTop (headerH);
-        auto top = head.removeFromTop (24);
-        close.setBounds (top.removeFromLeft (30).reduced (4, 3));
-        link.setBounds (top.removeFromRight (48).reduced (3));
-
-        auto bar = head.reduced (6, 5);
-        bypass.setBounds (bar.removeFromLeft (60));
-        bar.removeFromLeft (8);
-        auto presets = bar.withSizeKeepingCentre (juce::jmin (240, bar.getWidth()), bar.getHeight());
-        prev.setBounds (presets.removeFromLeft (24));
-        next.setBounds (presets.removeFromRight (24));
-        preset.setBounds (presets.reduced (2, 0));
+        auto head = r.removeFromTop (headerH).reduced (6, 5);
+        close.setBounds (head.removeFromLeft (24));
+        head.removeFromLeft (2);
+        bypass.setBounds (head.removeFromLeft (24));
+        head.removeFromLeft (6);
+        if (autoBtn != nullptr) { autoBtn->setBounds (head.removeFromLeft (62).reduced (0, 2)); head.removeFromLeft (8); }
+        link.setBounds (head.removeFromRight (26));
+        head.removeFromRight (6);
+        auto presets = head.removeFromRight (juce::jmin (230, juce::jmax (120, head.getWidth() / 2)));
+        prev.setBounds (presets.removeFromLeft (22));
+        next.setBounds (presets.removeFromRight (22));
+        preset.setBounds (presets.reduced (2, 1));
+        titleArea = head.withTrimmedRight (6);
 
         if (editor->isResizable()) editor->setBounds (r);
         else editor->setTopLeftPosition ((getWidth() - editor->getWidth()) / 2, headerH);
@@ -368,15 +461,15 @@ private:
     void fit()
     {
         const auto area = getLocalArea (editor.get(), editor->getLocalBounds());
-        setSize (juce::jmax (340, area.getWidth()), area.getHeight() + headerH);
+        setSize (juce::jmax (420, area.getWidth()), area.getHeight() + headerH);
     }
 
     void refresh() // bypass and programs can also change outside this window
     {
         auto& p = *insert.plugin;
         const bool many = p.getNumPrograms() > 1;
-        bypass.setToggleState (insert.bypass, juce::dontSendNotification);
-        for (auto* b : { &prev, &preset, &next })
+        bypass.setToggleState (! insert.bypass, juce::dontSendNotification); // lit = processing
+        for (auto* b : std::initializer_list<juce::Component*> { &prev, &preset, &next })
             b->setEnabled (many);
         preset.setButtonText (many ? p.getProgramName (p.getCurrentProgram()) : juce::String ("Manual"));
     }
@@ -384,6 +477,7 @@ private:
     void select (int program)
     {
         const int count = insert.plugin->getNumPrograms();
+        if (count <= 0) return;
         insert.plugin->setCurrentProgram ((program + count) % count);
         insert.edited = true;
         refresh();
@@ -404,22 +498,27 @@ private:
     Insert& insert;
     Doc& doc;
     std::unique_ptr<juce::AudioProcessorEditor> editor;
-    juce::TextButton close { "X" }, bypass { "Bypass" }, prev { "<" }, preset, next { ">" }, link { "Link" };
+    IconButton close { "Kapat", icons::cross() }, bypass { "Bypass", icons::power(), juce::Colour (0xff5aa8ff) },
+        prev { tr ("Önceki preset"), icons::chevron (false) }, next { "Sonraki preset", icons::chevron (true) },
+        link { "Link", icons::link(), juce::Colour (0xff5aa8ff) };
+    juce::TextButton preset;
+    std::unique_ptr<AutoButton> autoBtn; // only when the insert belongs to a channel
+    juce::Rectangle<int> titleArea;
     juce::ComponentDragger dragger;
     bool dragging = false;
 };
 
 struct PluginWindow : juce::DocumentWindow
 {
-    PluginWindow (Insert& insert, Doc& doc)
-        : DocumentWindow (insert.plugin->getName(), juce::Colour (0xff262626), 0)
+    PluginWindow (Insert& insert, Doc& doc, Engine* engine, Channel* channel)
+        : DocumentWindow (insert.plugin->getName(), juce::Colour (0xff1d2127), 0)
     {
         setTitleBarHeight (0); // PluginFrame draws the header
         auto& p = *insert.plugin;
         auto* editor = p.hasEditor() ? p.createEditorIfNeeded() : nullptr;
         if (editor == nullptr) editor = new juce::GenericAudioProcessorEditor (p);
         setResizable (editor->isResizable(), false);
-        setContentOwned (new PluginFrame (insert, doc, editor), true);
+        setContentOwned (new PluginFrame (insert, doc, editor, engine, channel), true);
         centreWithSize (getWidth(), getHeight());
     }
 
@@ -427,11 +526,15 @@ struct PluginWindow : juce::DocumentWindow
     void closeButtonPressed() override { setVisible (false); }
 };
 
-inline void openPluginWindow (Insert& insert, Doc& doc, const juce::String& channel)
+// shows the plug-in's window (made on first use). engine + channel: the window gets that channel's automation button.
+// onTop: stays above other windows (used from the Reverse Reverb window, which must not cover it)
+inline void openPluginWindow (Insert& insert, Doc& doc, const juce::String& channel, Engine* engine = nullptr,
+                              Channel* owner = nullptr, bool onTop = false)
 {
-    if (insert.window == nullptr) insert.window = std::make_unique<PluginWindow> (insert, doc);
+    if (insert.window == nullptr) insert.window = std::make_unique<PluginWindow> (insert, doc, engine, owner);
     auto* window = static_cast<PluginWindow*> (insert.window.get());
     window->setName (channel + " - " + insert.plugin->getName());
+    window->setAlwaysOnTop (onTop);
 
     for (int i = juce::TopLevelWindow::getNumTopLevelWindows(); --i >= 0;)
         if (auto* other = dynamic_cast<PluginWindow*> (juce::TopLevelWindow::getTopLevelWindow (i));
@@ -446,63 +549,99 @@ inline void openPluginWindow (Insert& insert, Doc& doc, const juce::String& chan
     window->toFront (true);
 }
 
-// click empty slot or the arrow: menu. double-click: editor. drag: reorder. dot: bypass.
+// click empty slot or the arrow: plug-in list. double-click: editor. drag: reorder. dot: bypass.
+// a chosen plug-in loads in the background; the slot says so meanwhile
 class SlotView : public juce::Component
 {
 public:
+    std::function<void()> onChange; // a plug-in came or went: the strip may need another empty slot
+
     SlotView (Engine& e, PluginLibrary& l, Channel& c, int i, Doc& d)
         : engine (e), library (l), channel (c), index (i), doc (d) { setRepaintsOnMouseActivity (true); }
 
+    int getIndex() const { return index; }
+    Insert* slot() const { return slotAt (channel.inserts, index); }
+
+    // what the slot shows; repaint only when this changes
+    juce::String state() const
+    {
+        if (loading) return "L" + pending;
+        auto* in = slot();
+        return in == nullptr ? juce::String() : (in->bypass ? "B" : "A") + in->plugin->getName();
+    }
+
     void paint (juce::Graphics& g) override
     {
-        auto& slot = channel.inserts[index];
-        const auto r = getLocalBounds().toFloat();
+        auto* in = slot();
+        const auto r = getLocalBounds().toFloat().reduced (0.5f);
+        const float corner = 3.0f;
 
-        if (slot == nullptr) // empty: a thin dark bar
+        if (in == nullptr && ! loading) // empty: a dark groove
         {
-            g.setColour (isMouseOver() ? theme::panel.brighter (0.15f) : juce::Colour (0xff141920));
-            g.fillRoundedRectangle (r, 4.0f);
-            g.setColour (juce::Colour (0xff0d1014));
-            g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
+            g.setColour (isMouseOver() ? juce::Colour (0xff2a3038) : juce::Colour (0xff15181c));
+            g.fillRoundedRectangle (r, corner);
+            g.setColour (juce::Colour (0xff0a0c0e));
+            g.drawRoundedRectangle (r, corner, 1.0f);
+            if (isMouseOver())
+            {
+                g.setColour (theme::dim);
+                g.setFont (Fonts::regular (10.0f));
+                g.drawText ("+", getLocalBounds(), juce::Justification::centred);
+            }
             return;
         }
 
-        const bool on = ! slot->bypass;
-        const auto base = (on ? theme::signal : theme::slot).brighter (isMouseOver() ? 0.15f : 0.0f);
-        g.setGradientFill (juce::ColourGradient (base.brighter (0.2f), 0.0f, r.getY(),
-                                                 base.darker (0.25f), 0.0f, r.getBottom(), false));
-        g.fillRoundedRectangle (r, 4.0f);
-        g.setColour (base.darker (0.7f));
-        g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
+        const bool on = in != nullptr && ! in->bypass;
+        const auto base = (loading ? juce::Colour (0xff3a4250) : on ? juce::Colour (0xff2b6cc4) : juce::Colour (0xff474d56))
+                              .brighter (isMouseOver() ? 0.12f : 0.0f);
+        g.setGradientFill (juce::ColourGradient (base.brighter (0.18f), 0.0f, r.getY(), base.darker (0.2f), 0.0f, r.getBottom(), false));
+        g.fillRoundedRectangle (r, corner);
+        g.setColour (base.darker (0.75f));
+        g.drawRoundedRectangle (r, corner, 1.0f);
 
         auto text = getLocalBounds();
-        const auto dot = text.removeFromLeft (12).toFloat().withSizeKeepingCentre (5.0f, 5.0f);
-        g.setColour (juce::Colours::white.withAlpha (on ? 0.95f : 0.5f));
-        if (on) g.fillEllipse (dot);
-        else    g.drawEllipse (dot, 1.0f);
-        g.drawText (juce::String::fromUTF8 ("\xe2\x96\xbe"), text.removeFromRight (12), juce::Justification::centred);
+        const auto power = text.removeFromLeft (13).toFloat().withSizeKeepingCentre (7.0f, 7.0f);
+        g.setColour (juce::Colours::white.withAlpha (on ? 0.95f : 0.45f));
+        if (! loading) drawPower (g, power, on);
+        g.drawText (tr ("▾"), text.removeFromRight (11), juce::Justification::centred);
 
-        g.setFont (juce::Font (juce::FontOptions (9.5f)));
-        g.drawText (slot->plugin->getName(), text, juce::Justification::centred, true);
+        g.setFont (Fonts::regular (10.0f));
+        g.setColour (juce::Colours::white.withAlpha (on || loading ? 0.95f : 0.6f));
+        g.drawText (loading ? pending + tr ("…") : in->plugin->getName(), text,
+                    juce::Justification::centred, true);
+    }
+
+    // the power symbol used for bypass everywhere: an open ring with a bar
+    static void drawPower (juce::Graphics& g, juce::Rectangle<float> a, bool on, float thickness = 1.2f)
+    {
+        const auto c = a.getCentre();
+        const float rad = a.getWidth() * 0.5f;
+        juce::Path ring;
+        ring.addCentredArc (c.x, c.y, rad, rad, 0.0f, 0.65f, juce::MathConstants<float>::twoPi - 0.65f, true);
+        g.strokePath (ring, juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.drawLine (c.x, c.y - rad - 0.5f, c.x, c.y + 0.5f, thickness);
+        juce::ignoreUnused (on);
     }
 
     void mouseUp (const juce::MouseEvent& e) override
     {
-        auto& slot = channel.inserts[index];
+        auto* in = slot();
 
         if (e.getDistanceFromDragStart() > 5)
         {
             auto* parent = getParentComponent();
             auto* target = dynamic_cast<SlotView*> (parent->getComponentAt (e.getEventRelativeTo (parent).getPosition()));
-            if (slot != nullptr && target != nullptr && &target->channel == &channel)
+            if (in != nullptr && target != nullptr && &target->channel == &channel)
                 moveTo (target->index);
             parent->repaint();
         }
-        else if (slot == nullptr || e.mods.isPopupMenu() || e.x >= getWidth() - 14)
+        else if (loading)
+            return;
+        else if (in == nullptr || e.mods.isPopupMenu() || e.x >= getWidth() - 12)
             showMenu();
         else if (e.x < 14)
         {
-            auto flip = [c = &channel, i = index] { if (auto& s = c->inserts[i]) s->bypass = ! s->bypass; };
+            auto flip = [c = &channel, i = index] { if (auto* x = slotAt (c->inserts, i)) x->bypass = ! x->bypass; };
             flip();
             doc.push (flip, flip);
             repaint();
@@ -511,35 +650,24 @@ public:
 
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
-        auto& slot = channel.inserts[index];
-        if (slot == nullptr || e.x < 14 || e.x >= getWidth() - 14) return;
-        openPluginWindow (*slot, doc, channel.name);
+        auto* in = slot();
+        if (in == nullptr || e.x < 14 || e.x >= getWidth() - 12) return;
+        openPluginWindow (*in, doc, channel.name, &engine, &channel);
     }
 
 private:
     void showMenu()
     {
-        juce::PopupMenu menu;
-        if (channel.inserts[index] != nullptr)
-        {
-            menu.addItem ("No Plug-in", [this] { doc.replaceInsert (engine, channel, index, nullptr); repaint(); });
-            menu.addSeparator();
-        }
-
-        menu.addItem ("Channel EQ", [this] { insert (ChannelEq::describe()); });
-        menu.addSeparator();
-
-        std::map<juce::String, juce::PopupMenu> makers;
-        for (const auto& d : library.list.getTypes())
-            if (! d.isInstrument)
-                makers[d.manufacturerName].addItem (d.name, [this, d] { insert (d); });
-        for (auto& [maker, sub] : makers)
-            menu.addSubMenu (maker, sub);
-
-        menu.addSeparator();
-        menu.addItem ("Add VST3 folder...", [this] { library.addFolder(); });
-        menu.addItem ("Rescan", [this] { library.scan (true); });
-        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this));
+        juce::Component::SafePointer<SlotView> safe (this);
+        showPluginPicker (library, *this, slot() != nullptr, false,
+                          [safe] (const juce::PluginDescription& d) { if (safe != nullptr) safe->insert (d); },
+                          [safe]
+                          {
+                              if (safe == nullptr) return;
+                              safe->doc.replaceInsert (safe->engine, safe->channel, safe->index, nullptr);
+                              safe->repaint();
+                              if (safe->onChange) safe->onChange();
+                          });
     }
 
     void moveTo (int to)
@@ -548,16 +676,32 @@ private:
         engine.moveInsert (channel, index, to);
         doc.push ([e = &engine, c = &channel, from = index, to] { e->moveInsert (*c, to, from); },
                   [e = &engine, c = &channel, from = index, to] { e->moveInsert (*c, from, to); });
+        if (onChange) onChange();
     }
 
     void insert (const juce::PluginDescription& d)
     {
-        juce::String error;
-        if (auto made = engine.makeInsert (library.format, d, error))
-            doc.replaceInsert (engine, channel, index, std::move (made));
-        else
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, d.name, error);
+        loading = true;
+        pending = d.name;
         repaint();
+        juce::Component::SafePointer<SlotView> safe (this);
+        auto* eng = &engine;
+        auto* ch = &channel;
+        auto* dc = &doc;
+        const int at = index;
+        engine.loadInsertAsync (library.format, d, [safe, eng, ch, dc, at, name = d.name] (std::unique_ptr<Insert> made,
+                                                                                           const juce::String& error)
+        {
+            if (made != nullptr && eng->owns (ch)) dc->replaceInsert (*eng, *ch, at, std::move (made));
+            else if (made == nullptr)
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, name, error);
+            if (safe != nullptr)
+            {
+                safe->loading = false;
+                safe->repaint();
+                if (safe->onChange) safe->onChange();
+            }
+        });
     }
 
     Engine& engine;
@@ -565,4 +709,6 @@ private:
     Channel& channel;
     const int index;
     Doc& doc;
+    bool loading = false;
+    juce::String pending;
 };

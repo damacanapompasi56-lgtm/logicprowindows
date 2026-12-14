@@ -1,14 +1,18 @@
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <map>
+#include <set>
 #include "Eq.h"
 #include "Clips.h"
+#include "Midi.h"
 
 struct Insert : juce::AudioProcessorParameter::Listener
 {
     std::unique_ptr<juce::AudioPluginInstance> plugin;
     std::unique_ptr<juce::Component> window; // declared after plugin: destroyed first
     std::atomic<bool> bypass { false }, crashed { false };
+    std::atomic<bool> leaving { false }; // about to be taken out: fades to dry first, then the engine swaps it
+    float wet = 0.0f; // audio thread: 0 = dry, 1 = processed; follows bypass in 20 ms ramps, so switching never clicks
     bool reported = false; // message thread: the crash warning was shown
     std::atomic<bool> edited { false }; // a parameter changed in the plug-in's editor
     std::unique_ptr<std::atomic<bool>[]> touched; // per parameter: held by the plug-in's own editor
@@ -71,24 +75,24 @@ struct Delay
     }
 };
 
-// the live Event FX chain of one region: VST3 slots that only that region's sound passes through. the region keeps
-// the plain data (EventSetup); the audio thread only works with this
-struct EventRuntime
+// one live Event FX chain: its plug-ins (no limit) and its own playback state
+struct EventChain
 {
-    static constexpr int numSlots = EventSetup::numSlots;
+    EventChain() { slots.reserve (32); failed.reserve (32); }
 
-    int id = 0;                              // the region it belongs to
-    std::shared_ptr<const EventSetup> setup; // what was last saved into the region; message thread
-    std::unique_ptr<Insert> slots[numSlots];
-    bool failed[numSlots] {};                // the setup has a plug-in here that could not be loaded
-    std::atomic<bool> post { false };        // false = before the channel strip, true = after it
-    std::unique_ptr<juce::Component> window; // the Event FX window; declared after slots: destroyed first
-    bool stale = false;                      // a slot was changed: save into the region again; message thread
+    std::vector<std::unique_ptr<Insert>> slots; // changed only under the engine lock
+    std::vector<char> failed;                   // the setup has a plug-in here that could not be loaded (message thread)
+    std::atomic<bool> off { false };            // the whole chain bypassed (every plug-in fades to dry)
     juce::AudioBuffer<float> buf;
-    Delay trim;                              // post: lines this chain up with the slowest one on the channel
-    double rate = 0.0;
-    int block = 0;
-    juce::int64 expect = -1, quiet = 0;      // audio thread: the next block it expects, silent samples since the end
+    Delay trim;                                 // post: lines this chain up with the slowest one on the channel
+    juce::int64 expect = -1, quiet = 0;         // audio thread: the next block it expects, silent samples since the end
+
+    // has a plug-in: the region's sound is routed through it (also while off, so switching never jumps)
+    bool active() const
+    {
+        for (auto& s : slots) if (s != nullptr && s->plugin != nullptr) return true;
+        return false;
+    }
 
     int latency() const
     {
@@ -115,6 +119,21 @@ struct EventRuntime
         trim.reset();
         quiet = 0;
     }
+};
+
+// the live Event FX of one region: two chains (0 = before the channel strip, 1 = after it). the region keeps the plain
+// data (EventSetup); the audio thread only works with this
+struct EventRuntime
+{
+    int id = 0;                              // the region it belongs to
+    std::shared_ptr<const EventSetup> setup; // what was last saved into the region; message thread
+    EventChain chain[2];
+    std::unique_ptr<juce::Component> window; // the Event FX window; declared after the chains: destroyed first
+    bool stale = false;                      // a slot was changed: save into the region again; message thread
+    double rate = 0.0;
+    int block = 0;
+
+    double tailSeconds() const { return juce::jmax (chain[0].tailSeconds(), chain[1].tailSeconds()); }
 };
 
 // false if the plug-in crashed or threw. kept free of C++ objects, as __try requires
@@ -182,21 +201,73 @@ inline bool valueAt (const std::vector<AutoPoint>& p, double t, float& out)
     return true;
 }
 
+// the insert at i, or nullptr (the list has no fixed length; gaps are allowed, as in Logic)
+template <typename List> inline auto* slotAt (List& list, int i)
+{
+    return i >= 0 && i < (int) list.size() ? list[(size_t) i].get() : nullptr;
+}
+
+// how many slots are in use: the last filled one + 1
+template <typename List> inline int slotsUsed (const List& list)
+{
+    for (int i = (int) list.size(); --i >= 0;)
+        if (list[(size_t) i] != nullptr) return i + 1;
+    return 0;
+}
+
+// what a channel is. audio and instrument channels are tracks (they have regions); aux and bus channels receive
+// sends and outputs (an aux usually holds a shared effect, a bus a submix); the master is the engine's own
+enum class ChannelKind { audio, instrument, aux, bus, master };
+
+inline const char* kindName (ChannelKind k)
+{
+    switch (k)
+    {
+        case ChannelKind::instrument: return "Inst";
+        case ChannelKind::aux:        return "Aux";
+        case ChannelKind::bus:        return "Bus";
+        case ChannelKind::master:     return "Master";
+        case ChannelKind::audio:      break;
+    }
+    return "Audio";
+}
+
+inline juce::Colour kindColour (ChannelKind k) // the default colour of a new channel
+{
+    switch (k)
+    {
+        case ChannelKind::instrument: return juce::Colour (0xff3fae4a);
+        case ChannelKind::aux:        return juce::Colour (0xffd0b32c);
+        case ChannelKind::bus:        return juce::Colour (0xffc2408f);
+        case ChannelKind::master:     return juce::Colour (0xff8a5cd6);
+        case ChannelKind::audio:      break;
+    }
+    return juce::Colour (0xff3d7fd0);
+}
+
 struct Channel // a track, a bus (aux) or the master
 {
-    static constexpr int numInserts = 6, numSends = 4;
+    Channel() { inserts.reserve (64); sends.reserve (32); } // room to grow without the lists moving
 
     juce::String name;
     juce::Colour colour { 0xff2ec4a6 };
-    bool isBus = false;
+    bool isBus = false;               // aux and bus: in Engine::buses, receives sends and outputs
+    ChannelKind kind = ChannelKind::audio;
+    int height = 76;                  // track height in the Tracks area (px); saved with the project
     Channel* output = nullptr; // nullptr = master
-    Send sends[numSends];
+    std::vector<std::unique_ptr<Send>> sends; // no limit; a send is never removed (No Send = no target), so undo steps
+                                              // can keep pointing at it
 
-    std::unique_ptr<Insert> inserts[numInserts];
+    std::vector<std::unique_ptr<Insert>> inserts; // no limit; changed only under the engine lock
     juce::AudioBuffer<float> input; // what is routed into a bus
     std::vector<Clip> clips;
     std::vector<AutoLane> lanes;
     LaneKey active; // the lane that Write mode records
+
+    std::unique_ptr<Insert> instrument; // instrument channels: the VST3 instrument or the Drum Rack
+    std::atomic<int> midiChannel { 1 }; // 1..16: the channel its notes go out on
+    juce::int64 midiExpect = -1;        // audio thread: where the next block should start; else all notes off first
+    bool midiWasPlaying = false;
 
     std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> recorder; // set while recording
     juce::File recFile;
@@ -216,6 +287,8 @@ struct Channel // a track, a bus (aux) or the master
 
 struct Take { Channel* channel; juce::File file; double start; };
 
+struct Marker { double t = 0.0; juce::String name; }; // a named spot on the timeline (ruler flag)
+
 class Engine : public juce::AudioIODeviceCallback
 {
 public:
@@ -227,35 +300,62 @@ public:
     std::atomic<double> position { 0.0 }, bpm { 120.0 };
     std::atomic<int> beats { 4 }, unit { 4 }, latency { 0 }; // latency: plug-ins, in samples
     static constexpr size_t maxPoints = 20000; // room reserved per automation lane
+    std::vector<Marker> markers;               // message thread only, sorted by time
 
     Engine()
     {
         formats.registerBasicFormats();
         writerThread.startThread();
+        liveMidi.reset (44100.0); // the MIDI input may deliver before the device starts
+        uiMidi.reset (44100.0);
         master.name = "Master";
-        master.colour = juce::Colour (0xffe8833a);
-        for (int i = 0; i < 8; ++i) add (false);
+        master.kind = ChannelKind::master;
+        master.colour = kindColour (ChannelKind::master);
     }
 
     double beatSeconds() const { return 60.0 / bpm * 4.0 / unit; }
 
-    Channel& add (bool bus)
+    Channel& add (bool bus) { return add (bus ? ChannelKind::bus : ChannelKind::audio); }
+
+    // a new channel named after its kind ("Audio 3", "Aux 1" ...); after: put it right behind that channel
+    Channel& add (ChannelKind kind, const Channel* after = nullptr)
     {
         auto c = std::make_unique<Channel>();
-        c->isBus = bus;
-        c->name = bus ? "Bus " + juce::String (++busCount) : "Kanal " + juce::String (++trackCount);
-        if (bus) c->colour = juce::Colour (0xffe6d34a);
+        c->kind = kind;
+        c->isBus = kind == ChannelKind::aux || kind == ChannelKind::bus;
+        c->name = juce::String (kindName (kind)) + " " + juce::String (nextNumber (kind));
+        c->colour = kindColour (kind);
         auto& ref = *c;
         prepareChannel (ref); // allocates, so before the lock: the audio thread cannot see it yet
 
         const juce::ScopedLock sl (lock);
-        (bus ? buses : tracks).push_back (std::move (c));
+        auto& list = c->isBus ? buses : tracks;
+        auto at = list.end();
+        for (auto it = list.begin(); it != list.end(); ++it)
+            if (it->get() == after) { at = std::next (it); break; }
+        list.insert (at, std::move (c));
         updateOrder();
         return ref;
     }
 
+    // the lowest number not used by a channel of this kind named "<Kind> <n>"
+    int nextNumber (ChannelKind kind) const
+    {
+        std::set<int> used;
+        const auto prefix = juce::String (kindName (kind)) + " ";
+        for (auto* list : { &tracks, &buses })
+            for (auto& c : *list)
+                if (c->kind == kind && c->name.startsWith (prefix))
+                    used.insert (c->name.fromFirstOccurrenceOf (prefix, false, false).getIntValue());
+        int n = 1;
+        while (used.count (n) > 0) ++n;
+        return n;
+    }
+
     void remove (Channel& c)
     {
+        flushSwaps (&c);
+        if (liveTarget == &c) liveTarget = nullptr;
         std::unique_ptr<Channel> dead; // destroyed after the lock is released
         {
             const juce::ScopedLock sl (lock);
@@ -263,7 +363,7 @@ public:
             {
                 if (other->output == &c) other->output = nullptr;
                 for (auto& s : other->sends)
-                    if (s.target == &c) s.target = nullptr;
+                    if (s->target == &c) s->target = nullptr;
             }
             auto& list = c.isBus ? buses : tracks;
             for (auto it = list.begin(); it != list.end(); ++it)
@@ -288,6 +388,27 @@ public:
             after = after || b.get() == &c;
         }
         return result;
+    }
+
+    // the send at i, made (with its delay line, outside the lock) if the channel has fewer
+    Send& ensureSend (Channel& c, int i)
+    {
+        while ((int) c.sends.size() <= i)
+        {
+            auto s = std::make_unique<Send>();
+            s->delay.prepare();
+            const juce::ScopedLock sl (lock);
+            c.sends.push_back (std::move (s));
+        }
+        return *c.sends[(size_t) i];
+    }
+
+    // sends in use: the last one with a target + 1
+    static int sendsUsed (const Channel& c)
+    {
+        for (int i = (int) c.sends.size(); --i >= 0;)
+            if (c.sends[(size_t) i]->target != nullptr) return i + 1;
+        return 0;
     }
 
     void route (Channel*& slot, Channel* target)
@@ -364,7 +485,7 @@ public:
     {
         const auto folder = mediaDir != juce::File()
                                 ? mediaDir
-                                : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("MixDesk/Audio");
+                                : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile (juce::String (APP_NAME) + "/Audio");
         folder.createDirectory();
         const auto file = folder.getNonexistentChildFile (juce::File::createLegalFileName (name), ".wav");
         {
@@ -407,7 +528,7 @@ public:
     std::map<int, std::shared_ptr<EventRuntime>> fxRuns; // by region id; kept after a delete, so undo gets it back
     std::vector<std::unique_ptr<Insert>> fxDead;        // plug-ins that were taken out, for the same reason
 
-    // the live chain of a region, built from its setup (message thread); nullptr without a plug-in format
+    // the live chains of a region, built from its setup (message thread); nullptr without a plug-in format
     std::shared_ptr<EventRuntime> buildRun (int id, std::shared_ptr<const EventSetup> setup)
     {
         if (vstFormat == nullptr || setup == nullptr) return nullptr;
@@ -415,53 +536,69 @@ public:
         auto r = std::make_shared<EventRuntime>();
         r->id = id;
         r->setup = setup;
-        r->post = setup->post;
-        for (int i = 0; i < EventRuntime::numSlots; ++i)
+        for (int k = 0; k < 2; ++k)
         {
-            const auto& slot = setup->slots[i];
-            if (slot.desc.name.isEmpty()) continue;
-
-            juce::String error;
-            auto insert = makeInsert (*vstFormat, slot.desc, error, slot.state.getSize() > 0 ? &slot.state : nullptr);
-            if (insert == nullptr)
+            auto& ch = r->chain[k];
+            ch.off = setup->off[k];
+            for (auto& slot : setup->chain[k])
             {
-                r->failed[i] = true;
-                fxProblems.add ("Event FX: " + slot.desc.name + ": " + error);
-                continue;
+                std::unique_ptr<Insert> insert;
+                bool failed = false;
+                if (slot.desc.name.isNotEmpty())
+                {
+                    juce::String error;
+                    insert = makeInsert (*vstFormat, slot.desc, error, slot.state.getSize() > 0 ? &slot.state : nullptr);
+                    if (insert == nullptr)
+                    {
+                        failed = true;
+                        fxProblems.add ("Event FX: " + slot.desc.name + ": " + error);
+                    }
+                    else insert->bypass = slot.bypass;
+                }
+                ch.slots.push_back (std::move (insert));
+                ch.failed.push_back (failed ? 1 : 0);
             }
-            insert->bypass = slot.bypass;
-            r->slots[i] = std::move (insert);
         }
         prepareRun (*r);
         return r;
     }
 
-    // the chain as plain data, with the plug-ins' states as they are now
+    // the chains as plain data, with the plug-ins' states as they are now
     std::shared_ptr<const EventSetup> snapshotFx (const EventRuntime& r) const
     {
         auto s = std::make_shared<EventSetup>();
-        s->post = r.post;
-        for (int i = 0; i < EventRuntime::numSlots; ++i)
+        for (int k = 0; k < 2; ++k)
         {
-            if (auto& in = r.slots[i]; in != nullptr && in->plugin != nullptr)
+            const auto& ch = r.chain[k];
+            s->off[k] = ch.off;
+            for (size_t i = 0; i < ch.slots.size(); ++i)
             {
-                s->slots[i].desc = in->plugin->getPluginDescription();
-                in->plugin->getStateInformation (s->slots[i].state);
-                s->slots[i].bypass = in->bypass;
+                EventSetup::Slot slot;
+                if (auto& in = ch.slots[i]; in != nullptr && in->plugin != nullptr)
+                {
+                    slot.desc = in->plugin->getPluginDescription();
+                    in->plugin->getStateInformation (slot.state);
+                    slot.bypass = in->bypass;
+                }
+                else if (i < ch.failed.size() && ch.failed[i] != 0 && r.setup != nullptr && i < r.setup->chain[k].size())
+                    slot = r.setup->chain[k][i]; // not loaded now: keep what the project had
+                s->chain[k].push_back (slot);
             }
-            else if (r.failed[i] && r.setup != nullptr) // not loaded now: keep what the project had
-                s->slots[i] = r.setup->slots[i];
+            while (! s->chain[k].empty() && s->chain[k].back().desc.name.isEmpty()) s->chain[k].pop_back();
         }
         return s;
     }
 
-    // puts a plug-in (or nothing) in a slot; the old one is kept alive because undo steps of its window point at it
-    void fxExchange (EventRuntime& r, int i, std::unique_ptr<Insert> next)
+    // puts a plug-in (or nothing) in slot i of chain k (the chain grows when needed); the old one is kept alive because
+    // undo steps of its window point at it
+    void fxExchange (EventRuntime& r, int k, int i, std::unique_ptr<Insert> next)
     {
+        auto& ch = r.chain[k];
         {
             const juce::ScopedLock sl (lock);
-            std::swap (r.slots[i], next);
-            r.failed[i] = false;
+            if (i >= (int) ch.slots.size()) { ch.slots.resize ((size_t) i + 1); ch.failed.resize ((size_t) i + 1, 0); }
+            std::swap (ch.slots[(size_t) i], next);
+            ch.failed[(size_t) i] = 0;
             r.stale = true;
         }
         if (next != nullptr)
@@ -471,28 +608,33 @@ public:
         }
     }
 
-    void fxMove (EventRuntime& r, int from, int to)
+    void fxMove (EventRuntime& r, int k, int from, int to)
     {
-        auto moved = std::make_shared<EventSetup> (*r.setup); // slots that failed to load move too
-        auto rotate = [from, to] (auto* a)
+        auto& ch = r.chain[k];
+        if (from == to || from < 0 || to < 0) return;
+        auto rotate = [from, to] (auto& v)
         {
-            if (from < to) std::rotate (a + from, a + from + 1, a + to + 1);
-            else           std::rotate (a + to, a + from, a + from + 1);
+            const auto b = v.begin();
+            if (from < to) std::rotate (b + from, b + from + 1, b + to + 1);
+            else           std::rotate (b + to, b + from, b + from + 1);
         };
-        rotate (moved->slots);
+        auto moved = std::make_shared<EventSetup> (*r.setup); // slots that failed to load move too
+        const int n = juce::jmax (from, to) + 1;
+        if ((int) moved->chain[k].size() < n) moved->chain[k].resize ((size_t) n);
 
         const juce::ScopedLock sl (lock);
-        rotate (r.slots);
-        rotate (r.failed);
+        if ((int) ch.slots.size() < n) { ch.slots.resize ((size_t) n); ch.failed.resize ((size_t) n, 0); }
+        rotate (moved->chain[k]);
+        rotate (ch.slots);
+        rotate (ch.failed);
         r.setup = moved;
         r.stale = true;
     }
 
-    void fxRoute (EventRuntime& r, bool post)
+    void fxSetOff (EventRuntime& r, int k, bool off)
     {
-        const juce::ScopedLock sl (lock);
-        r.post = post;
-        r.expect = -1;
+        r.chain[k].off = off;
+        r.stale = true;
     }
 
     // the region's live chain, made empty if it has none yet
@@ -524,13 +666,17 @@ public:
         bool any = false;
         for (auto& [id, r] : fxRuns)
         {
-            bool dirty = r->stale || r->setup->post != r->post.load();
-            for (int i = 0; i < EventRuntime::numSlots; ++i)
-                if (auto& s = r->slots[i]; s != nullptr)
-                {
-                    dirty = s->edited.exchange (false) || dirty;
-                    dirty = dirty || s->bypass.load() != r->setup->slots[i].bypass;
-                }
+            bool dirty = r->stale;
+            for (int k = 0; k < 2; ++k)
+            {
+                dirty = dirty || r->setup->off[k] != r->chain[k].off.load();
+                for (size_t i = 0; i < r->chain[k].slots.size(); ++i)
+                    if (auto& s = r->chain[k].slots[i]; s != nullptr)
+                    {
+                        dirty = s->edited.exchange (false) || dirty;
+                        dirty = dirty || i >= r->setup->chain[k].size() || s->bypass.load() != r->setup->chain[k][i].bypass;
+                    }
+            }
             if (! dirty) continue;
 
             r->stale = false;
@@ -607,18 +753,36 @@ public:
 
     // --- inserts ---
 
-    // created and prepared, not installed yet (see exchange)
+    // the built-in processors (Channel EQ, Drum Rack); nullptr if d is not one of them
+    static std::unique_ptr<juce::AudioPluginInstance> makeBuiltin (const juce::PluginDescription& d)
+    {
+        if (d.pluginFormatName != BUILTIN_FORMAT) return nullptr;
+        if (d.fileOrIdentifier.endsWith ("/DrumRack")) return std::make_unique<DrumRack>();
+        return std::make_unique<ChannelEq>();
+    }
+
+    // created and prepared, not installed yet (see exchange). synchronous: for project and preset loading
     std::unique_ptr<Insert> makeInsert (juce::AudioPluginFormat& format, const juce::PluginDescription& d,
                                         juce::String& error, const juce::MemoryBlock* state = nullptr)
     {
-        auto insert = std::make_unique<Insert>();
-        if (d.pluginFormatName == "MixDesk") // built in
-            insert->plugin = std::make_unique<ChannelEq>();
-        else
-            insert->plugin = format.createInstanceFromDescription (d, sampleRate, blockSize, error);
-        if (insert->plugin == nullptr)
-            return nullptr;
+        auto plugin = d.pluginFormatName == BUILTIN_FORMAT ? makeBuiltin (d)
+                                                           : format.createInstanceFromDescription (d, sampleRate, blockSize, error);
+        return wrapInsert (std::move (plugin), error, state);
+    }
 
+    std::unique_ptr<Insert> wrapInsert (std::unique_ptr<juce::AudioPluginInstance> plugin, juce::String& error,
+                                        const juce::MemoryBlock* state = nullptr)
+    {
+        if (plugin == nullptr)
+        {
+            if (error.isEmpty()) error = "The plug-in could not be created";
+            return nullptr;
+        }
+
+        auto insert = std::make_unique<Insert>();
+        insert->plugin = std::move (plugin);
+        if (auto* rack = dynamic_cast<DrumRack*> (insert->plugin.get())) // its pads load their sample files
+            rack->reader = [this] (const juce::File& f) { return readSource (f); };
         prepareInsert (*insert);
         if (channelsFor (*insert->plugin) > maxPluginChannels)
         {
@@ -632,15 +796,99 @@ public:
         return insert;
     }
 
-    // puts `other` in the slot and leaves the slot's old insert in `other`
+    using Loaded = std::function<void (std::unique_ptr<Insert>, const juce::String&)>;
+
+    // loads a plug-in without holding up the UI or the audio: the format creates it asynchronously, the callback
+    // gets it prepared (message thread). the audio thread only ever sees the finished insert, swapped in under the lock
+    void loadInsertAsync (juce::AudioPluginFormat& format, const juce::PluginDescription& d, Loaded done)
+    {
+        std::weak_ptr<bool> life = alive;
+        if (d.pluginFormatName == BUILTIN_FORMAT)
+        {
+            juce::MessageManager::callAsync ([this, life, d, done]
+            {
+                if (life.expired()) return;
+                juce::String error;
+                auto made = wrapInsert (makeBuiltin (d), error);
+                done (std::move (made), error);
+            });
+            return;
+        }
+
+        format.createPluginInstanceAsync (d, sampleRate, blockSize,
+            [this, life, done] (std::unique_ptr<juce::AudioPluginInstance> p, const juce::String& err)
+            {
+                if (life.expired()) return; // the engine is gone (the app is closing)
+                juce::String error (err);
+                auto made = wrapInsert (std::move (p), error);
+                done (std::move (made), error);
+            });
+    }
+
+    // true while c is one of this engine's channels (async callbacks check before they touch it)
+    bool owns (const Channel* c) const
+    {
+        if (c == &master) return true;
+        for (auto* list : { &tracks, &buses })
+            for (auto& x : *list)
+                if (x.get() == c) return true;
+        return false;
+    }
+
+    // puts `other` in the slot (the list grows when needed) and leaves the slot's old insert in `other`
     void swapInsert (Channel& c, int i, std::unique_ptr<Insert>& other)
     {
+        if (i < 0) return;
+        if (other != nullptr) other->leaving = false;
         {
             const juce::ScopedLock sl (lock);
-            std::swap (c.inserts[i], other);
+            if (i >= (int) c.inserts.size()) c.inserts.resize ((size_t) i + 1); // within the reserved room: no allocation
+            std::swap (c.inserts[(size_t) i], other);
         }
         if (other != nullptr && other->window != nullptr)
             other->window->setVisible (false);
+    }
+
+    // like swapInsert, but an insert that is playing first fades to dry (20 ms), so taking it out never clicks.
+    // the swap then happens in service(); swaps run in the order they were asked for
+    void swapSmooth (Channel& c, int i, std::shared_ptr<std::unique_ptr<Insert>> held)
+    {
+        auto* now = slotAt (c.inserts, i);
+        const bool audible = now != nullptr && now->wet > 0.001f && ! now->crashed && running;
+        if (! audible && pendingSwaps.empty())
+        {
+            swapInsert (c, i, *held);
+            return;
+        }
+        if (now != nullptr) now->leaving = true;
+        pendingSwaps.push_back ({ &c, i, std::move (held), now, juce::Time::getMillisecondCounter() });
+    }
+
+    // message thread, about 30 times a second: finishes the swaps whose insert has faded out (or waited 150 ms)
+    void service()
+    {
+        while (! pendingSwaps.empty())
+        {
+            auto& p = pendingSwaps.front();
+            const bool faded = p.fading == nullptr || p.fading->wet <= 0.001f
+                            || juce::Time::getMillisecondCounter() - p.since > 150;
+            if (! faded) break;
+            auto job = std::move (p);
+            pendingSwaps.erase (pendingSwaps.begin());
+            swapInsert (*job.channel, job.index, *job.held);
+        }
+    }
+
+    // runs every pending swap now (for one channel, or all): before a channel goes, a project closes or a bounce
+    void flushSwaps (const Channel* only = nullptr)
+    {
+        for (size_t k = 0; k < pendingSwaps.size();)
+        {
+            if (only != nullptr && pendingSwaps[k].channel != only) { ++k; continue; }
+            auto job = std::move (pendingSwaps[k]);
+            pendingSwaps.erase (pendingSwaps.begin() + (std::ptrdiff_t) k);
+            swapInsert (*job.channel, job.index, *job.held);
+        }
     }
 
     std::unique_ptr<Insert> exchange (Channel& c, int i, std::unique_ptr<Insert> next)
@@ -649,22 +897,54 @@ public:
         return next;
     }
 
+    // puts an instrument on a channel; the old one comes back (its window hidden)
+    std::unique_ptr<Insert> setInstrument (Channel& c, std::unique_ptr<Insert> next)
+    {
+        if (next != nullptr) next->wet = 1.0f;
+        {
+            const juce::ScopedLock sl (lock);
+            std::swap (c.instrument, next);
+            c.midiExpect = -1;
+        }
+        if (next != nullptr && next->window != nullptr) next->window->setVisible (false);
+        return next;
+    }
+
+    // live MIDI: from the MIDI inputs (to armed instrument tracks and the selected one) and from the UI (piano roll keys,
+    // sample previews of the drum rack); the audio thread takes them block by block
+    juce::MidiMessageCollector liveMidi, uiMidi;
+    std::atomic<Channel*> liveTarget { nullptr }; // the instrument track the keyboard plays (the selected one)
+
     // the old plugin and its window die here, outside the audio lock
     void setInsert (Channel& c, int i, std::unique_ptr<Insert> insert) { swapInsert (c, i, insert); }
 
     void moveInsert (Channel& c, int from, int to)
     {
+        if (from < 0 || to < 0 || from == to) return;
+        flushSwaps (&c);
         const juce::ScopedLock sl (lock);
-        auto* s = c.inserts;
+        if (juce::jmax (from, to) >= (int) c.inserts.size()) c.inserts.resize ((size_t) juce::jmax (from, to) + 1);
+        auto s = c.inserts.begin();
         if (from < to) std::rotate (s + from, s + from + 1, s + to + 1);
         else           std::rotate (s + to, s + from, s + from + 1);
+    }
+
+    // every insert jumps to where its bypass says (no fade): offline renders start clean
+    void settleInserts()
+    {
+        auto settle = [] (auto& list) { for (auto& i : list) if (i != nullptr) i->wet = i->bypass || i->leaving ? 0.0f : 1.0f; };
+        for (auto* c : order) settle (c->inserts);
+        settle (master.inserts);
+        for (auto& [id, r] : fxRuns) { settle (r->chain[0].slots); settle (r->chain[1].slots); }
     }
 
     // removes every channel and resets the master and the tempo; destroy the views first
     void clear()
     {
+        flushSwaps();
+        liveTarget = nullptr;
         std::vector<std::unique_ptr<Channel>> dead;
-        std::unique_ptr<Insert> deadInserts[Channel::numInserts];
+        std::vector<std::unique_ptr<Insert>> deadInserts;
         auto deadRuns = std::move (fxRuns); // destroyed after the lock is released
         fxRuns.clear();
         auto graveInserts = std::move (fxDead);
@@ -672,6 +952,7 @@ public:
             const juce::ScopedLock sl (lock);
             playing = false;
             recording = false;
+            markers.clear();
             position = 0.0;
             playSamples = 0;
             bpm = 120.0;
@@ -682,8 +963,8 @@ public:
             tracks.clear();
             buses.clear();
             order.clear();
-            trackCount = busCount = 0;
-            for (int i = 0; i < Channel::numInserts; ++i) std::swap (master.inserts[i], deadInserts[i]);
+            std::swap (master.inserts, deadInserts);
+            master.inserts.reserve (64);
             master.gain = 1.0f;
             master.pan = 0.0f;
             master.mute = false;
@@ -721,7 +1002,7 @@ public:
         int count = 0;
         for (auto& c : tracks)
         {
-            if (! c->armed) continue;
+            if (! c->armed || c->kind != ChannelKind::audio) continue; // armed instrument tracks only monitor MIDI
 
             folder.createDirectory();
             const auto file = folder.getNonexistentChildFile (juce::File::createLegalFileName (c->name), ".wav");
@@ -800,6 +1081,7 @@ public:
         resetLanes();
         for (auto* c : order) prepareDelays (*c);
         playing = true;
+        settleInserts();
         for (int left = updateLatency(); left > 0; left -= blockSize) // drop the plug-ins' lead-in
             render (juce::jmin (left, blockSize));
     }
@@ -810,6 +1092,10 @@ public:
         bool any = false;
         auto check = [&any] (Channel& c)
         {
+            if (c.instrument != nullptr && c.instrument->edited.exchange (false)) any = true;
+            if (c.instrument != nullptr)
+                if (auto* rack = dynamic_cast<DrumRack*> (c.instrument->plugin.get()); rack != nullptr && rack->changed.exchange (false))
+                    any = true;
             for (auto& i : c.inserts)
             {
                 if (i == nullptr) continue;
@@ -828,6 +1114,11 @@ public:
     {
         auto check = [] (Channel& c) -> juce::String
         {
+            if (auto& i = c.instrument; i != nullptr && i->crashed && ! i->reported)
+            {
+                i->reported = true;
+                return c.name + ": " + i->plugin->getName();
+            }
             for (auto& i : c.inserts)
                 if (i != nullptr && i->crashed && ! i->reported)
                 {
@@ -839,7 +1130,8 @@ public:
         for (auto* c : order)
             if (auto s = check (*c); s.isNotEmpty()) return s;
         for (auto& [id, r] : fxRuns)
-            for (auto& i : r->slots)
+            for (auto& ch : r->chain)
+            for (auto& i : ch.slots)
                 if (i != nullptr && i->crashed && ! i->reported)
                 {
                     i->reported = true;
@@ -862,12 +1154,18 @@ public:
         blockSize = block;
         playSamples = (juce::int64) std::llround (position * newRate);
         fx.setSize (maxPluginChannels, block);
+        dryBuf.setSize (2, block);
         mix.setSize (2, block);
         temp.setSize (2, block);
         delayed.setSize (2, block);
         postRest.setSize (2, block);
         postWet.setSize (2, block);
         midi.ensureSize (4096);
+        instMidi.ensureSize (32768);
+        liveBlock.ensureSize (8192);
+        uiBlock.ensureSize (8192);
+        liveMidi.reset (newRate);
+        uiMidi.reset (newRate);
         for (auto* c : order) prepareChannel (*c);
         prepareChannel (master);
     }
@@ -892,7 +1190,7 @@ public:
             {
                 if (c->output != nullptr) c->output->carry = true;
                 for (auto& s : c->sends)
-                    if (s.target != nullptr) s.target->carry = true;
+                    if (s->target != nullptr) s->target->carry = true;
             }
 
         for (auto it = order.rbegin(); it != order.rend(); ++it)
@@ -900,7 +1198,7 @@ public:
             auto& c = **it;
             c.lead = c.solo || (c.output != nullptr && c.output->lead);
             for (auto& s : c.sends)
-                c.lead = c.lead || (s.target != nullptr && s.target->lead);
+                c.lead = c.lead || (s->target != nullptr && s->target->lead);
         }
 
         updateLatency();
@@ -917,7 +1215,9 @@ public:
             {
                 temp.clear();
 
-                if (c->armed && inL != nullptr) // an armed track plays its input instead of its regions
+                if (c->kind == ChannelKind::instrument)
+                    playInstrument (*c, n, s0);
+                else if (c->armed && inL != nullptr) // an armed track plays its input instead of its regions
                 {
                     const float* l = c->inputSel == 1 ? inR : inL;
                     const float* r = c->inputSel == 2 ? inR : l;
@@ -946,8 +1246,8 @@ public:
 
             auto sendAll = [&] (bool pre)
             {
-                for (auto& s : c->sends)
-                    if (s.target != nullptr && s.pre == pre)
+                for (auto& sp : c->sends)
+                    if (auto& s = *sp; s.target != nullptr && s.pre == pre)
                     {
                         // a pre send is tapped before the Post-Strip wait, so it waits that long here
                         s.delay.run (temp, delayed, n, s.target->inLat - c->outLat + (pre ? postLatency (*c) : 0));
@@ -978,15 +1278,32 @@ public:
     void audioDeviceAboutToStart (juce::AudioIODevice* d) override
     {
         prepare (d->getCurrentSampleRate(), d->getCurrentBufferSizeSamples());
+        running = true;
     }
 
-    void audioDeviceStopped() override {}
+    void audioDeviceStopped() override { running = false; }
+
+    std::atomic<bool> running { false }; // the device callback is live (fades only happen then)
+    std::atomic<double> renderLoad { 0.0 }; // share of the block time the last callback needed, for the Performance panel
+    double getSampleRate() const { return sampleRate; }
+    int getBlockSize() const { return blockSize; }
 
     void audioDeviceIOCallbackWithContext (const float* const* in, int numIn, float* const* out, int numOut, int n,
                                            const juce::AudioIODeviceCallbackContext&) override
     {
         const juce::ScopedNoDenormals noDenormals;
+        const auto startTicks = juce::Time::getHighResolutionTicks();
         for (int o = 0; o < numOut; ++o) juce::FloatVectorOperations::clear (out[o], n);
+        struct Measure // the time this callback took, as a share of the time the block lasts
+        {
+            Engine& e; juce::int64 t0; int n;
+            ~Measure()
+            {
+                const double used = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0);
+                const double load = used * e.sampleRate / juce::jmax (1, n);
+                e.renderLoad = e.renderLoad.load() * 0.9 + load * 0.1;
+            }
+        } measure { *this, startTicks, n };
 
         // never sleeps on the lock: a short spin, then one silent block
         juce::ScopedTryLock sl (lock);
@@ -1005,7 +1322,11 @@ public:
 
             const bool was = playing;
             const auto s0 = playSamples;
+            liveMidi.removeNextBlockOfMessages (liveBlock, k);
+            uiMidi.removeNextBlockOfMessages (uiBlock, k);
             render (k);
+            liveBlock.clear();
+            uiBlock.clear();
             if (was && metronome) click (k, s0 - latency); // the click is for monitoring only, never bounced
             mixPreview (done, k);
 
@@ -1056,6 +1377,8 @@ private:
             if (clip.run != nullptr) prepareRun (*clip.run);
         for (auto& i : c.inserts)
             if (i != nullptr) prepareInsert (*i);
+        if (c.instrument != nullptr) prepareInsert (*c.instrument);
+        c.midiExpect = -1;
         prepareDelays (c);
     }
 
@@ -1063,12 +1386,14 @@ private:
     {
         c.delay.prepare();
         c.postDelay.prepare();
-        for (auto& s : c.sends) s.delay.prepare();
+        for (auto& s : c.sends) s->delay.prepare();
     }
 
     static int insertLatency (const Channel& c)
     {
         int total = 0;
+        if (auto& i = c.instrument; i != nullptr && i->plugin != nullptr && ! i->crashed)
+            total += i->plugin->getLatencySamples();
         for (auto& i : c.inserts)
             if (i != nullptr && i->plugin != nullptr && ! i->bypass && ! i->crashed)
                 total += i->plugin->getLatencySamples();
@@ -1086,7 +1411,7 @@ private:
             auto& to = c->output != nullptr ? c->output->inLat : mixLat;
             to = juce::jmax (to, c->outLat);
             for (auto& s : c->sends)
-                if (s.target != nullptr) s.target->inLat = juce::jmax (s.target->inLat, c->outLat);
+                if (s->target != nullptr) s->target->inLat = juce::jmax (s->target->inLat, c->outLat);
         }
         latency = mixLat + insertLatency (master);
         return latency;
@@ -1114,36 +1439,89 @@ private:
         last = g;
     }
 
+    // an instrument track: its MIDI regions (and live notes) go through the instrument into temp. a jump, a stop or a
+    // new instrument first sends all notes off, so nothing hangs
+    void playInstrument (Channel& c, int n, juce::int64 s0)
+    {
+        instMidi.clear();
+        const int ch = juce::jlimit (1, 16, c.midiChannel.load());
+        if ((playing && c.midiExpect != s0) || (! playing && c.midiWasPlaying))
+            for (int k = 1; k <= 16; ++k)
+            {
+                instMidi.addEvent (juce::MidiMessage::allNotesOff (k), 0);
+                instMidi.addEvent (juce::MidiMessage::allSoundOff (k), 0);
+            }
+        if (playing)
+        {
+            const double spb = 60.0 / bpm;
+            for (auto& clip : c.clips)
+                if (clip.midi != nullptr) scheduleMidi (clip, *clip.midi, spb, s0, n, sampleRate, ch, instMidi);
+        }
+        auto addLive = [&] (const juce::MidiBuffer& from)
+        {
+            for (const auto meta : from)
+            {
+                auto m = meta.getMessage();
+                if (m.getChannel() > 0) m.setChannel (ch);
+                instMidi.addEvent (m, juce::jlimit (0, n - 1, meta.samplePosition));
+            }
+        };
+        if (&c == liveTarget.load() || c.armed) addLive (liveBlock);
+        if (&c == liveTarget.load()) addLive (uiBlock);
+        c.midiExpect = playing ? s0 + n : -1;
+        c.midiWasPlaying = playing;
+
+        auto& i = c.instrument;
+        if (i == nullptr || i->plugin == nullptr || i->crashed) return;
+        auto& p = *i->plugin;
+        const juce::ScopedTryLock sl (p.getCallbackLock());
+        if (! sl.isLocked() || p.isSuspended()) return;
+        fx.setSize (channelsFor (p), n, false, false, true);
+        fx.clear();
+        if (! processGuarded (p, fx, instMidi) || ! std::isfinite (fx.getRMSLevel (0, 0, n)))
+        {
+            i->crashed = true;
+            return;
+        }
+        temp.copyFrom (0, 0, fx, 0, 0, n);
+        temp.copyFrom (1, 0, fx, p.getTotalNumOutputChannels() > 1 ? 1 : 0, 0, n);
+    }
+
     // overlapping regions add; fades and crossfades are applied by mixClip
     void playClips (const Channel& c, int n, juce::int64 s0)
     {
         for (auto& clip : c.clips)
         {
-            if (clip.run == nullptr || clip.run->post) mixClip (clip, temp.getArrayOfWritePointers(), n, s0, sampleRate);
-            else playPre (clip, n, s0); // Pre-Strip: through its own chain first, then into the channel
+            if (clip.run == nullptr || ! clip.run->chain[0].active()) mixClip (clip, temp.getArrayOfWritePointers(), n, s0, sampleRate);
+            else playPre (clip, n, s0); // through its own Pre-Strip chain first, then into the channel
         }
     }
 
     // --- Event FX, audio side ---
+
+    static bool hasPost (const Clip& clip) { return clip.run != nullptr && clip.run->chain[1].active(); }
 
     // the slowest Post-Strip chain on a channel: the rest of the channel waits that long, so everything stays in time
     static int postLatency (const Channel& c)
     {
         int lat = 0;
         for (auto& clip : c.clips)
-            if (clip.run != nullptr && clip.run->post) lat = juce::jmax (lat, clip.run->latency());
+            if (hasPost (clip)) lat = juce::jmax (lat, clip.run->chain[1].latency());
         return lat;
     }
 
     void prepareRun (EventRuntime& r)
     {
-        r.buf.setSize (2, blockSize);
-        r.trim.prepare();
-        for (auto& s : r.slots)
-            if (s != nullptr) prepareInsert (*s);
+        for (auto& ch : r.chain)
+        {
+            ch.buf.setSize (2, blockSize);
+            ch.trim.prepare();
+            for (auto& s : ch.slots)
+                if (s != nullptr) prepareInsert (*s);
+            ch.expect = -1;
+        }
         r.rate = sampleRate;
         r.block = blockSize;
-        r.expect = -1;
     }
 
     // every region with a chain gets its own live chain: kept when it is its own and current, otherwise built from the setup
@@ -1167,7 +1545,7 @@ private:
 
     // whether a chain has to run in this block: while its input lasts, then for its tail (the plug-ins' own tail time,
     // and after that until the output has been quiet for half a second; 30 s at most)
-    bool eventStep (EventRuntime& r, juce::int64 s0, int n, juce::int64 inStart, juce::int64 inEnd)
+    bool eventStep (EventChain& r, juce::int64 s0, int n, juce::int64 inStart, juce::int64 inEnd)
     {
         const bool contiguous = r.expect == s0;
         if (s0 + n > inStart && s0 < inEnd)
@@ -1183,19 +1561,20 @@ private:
         return since < (juce::int64) (30.0 * sampleRate) && (since < tail || r.quiet < (juce::int64) (0.5 * sampleRate));
     }
 
-    static void eventDone (EventRuntime& r, const juce::AudioBuffer<float>& out, juce::int64 s0, int n, juce::int64 inEnd)
+    static void eventDone (EventChain& r, const juce::AudioBuffer<float>& out, juce::int64 s0, int n, juce::int64 inEnd)
     {
         r.expect = s0 + n;
         if (s0 >= inEnd)
             r.quiet = juce::jmax (out.getMagnitude (0, 0, n), out.getMagnitude (1, 0, n)) < 1.0e-4f ? r.quiet + n : 0;
     }
 
-    // Pre-Strip: the region alone goes through its chain and is added to the channel before the inserts. the audio is read
+    // Pre-Strip: the region alone goes through chain 0 and is added to the channel before the inserts. the audio is read
     // `lat` samples ahead, so what comes out of the chain lands exactly where the region is
     void playPre (const Clip& clip, int n, juce::int64 s0)
     {
         if (clip.mute) return;
-        auto& r = *clip.run;
+        auto& r = clip.run->chain[0];
+        const bool off = r.off;
         const int lat = r.latency();
         const auto startS = (juce::int64) std::floor (clip.start * sampleRate) - lat,
                    endS = (juce::int64) std::ceil (clip.end() * sampleRate) - lat;
@@ -1208,22 +1587,22 @@ private:
                 const int k = juce::jmin (n, lat - done);
                 r.buf.clear();
                 mixClip (clip, r.buf.getArrayOfWritePointers(), k, s0 + done, sampleRate);
-                processChain (r.slots, EventRuntime::numSlots, r.buf, k);
+                processChain (r.slots, r.buf, k, off);
             }
 
         r.buf.clear();
         mixClip (clip, r.buf.getArrayOfWritePointers(), n, s0 + lat, sampleRate);
-        processChain (r.slots, EventRuntime::numSlots, r.buf, n);
+        processChain (r.slots, r.buf, n, off);
         for (int ch = 0; ch < 2; ++ch) temp.addFrom (ch, 0, r.buf, ch, 0, n);
         eventDone (r, r.buf, s0, n, endS);
     }
 
-    // Post-Strip: while the region lasts, the channel's signal after inserts and fader goes through the chain; outside it
+    // Post-Strip: while the region lasts, the channel's signal after inserts and fader goes through chain 1; outside it
     // nothing is touched. the tail is added on top. regions that overlap each other are all processed from the same signal
     void playPost (Channel& c, int n, juce::int64 s0, bool audible)
     {
         bool has = false;
-        for (auto& clip : c.clips) has = has || (clip.run != nullptr && clip.run->post);
+        for (auto& clip : c.clips) has = has || hasPost (clip);
         if (! has) return;
 
         const int lat = postLatency (c);
@@ -1234,8 +1613,8 @@ private:
         if (playing)
             for (auto& clip : c.clips)
             {
-                if (clip.run == nullptr || ! clip.run->post || clip.mute) continue;
-                auto& r = *clip.run;
+                if (! hasPost (clip) || clip.mute) continue;
+                auto& r = clip.run->chain[1];
                 const auto startS = (juce::int64) std::floor (clip.start * sampleRate),
                            endS = (juce::int64) std::ceil (clip.end() * sampleRate);
                 if (! eventStep (r, s0, n, startS, endS) || r.buf.getNumSamples() < n) continue;
@@ -1249,7 +1628,7 @@ private:
                         postRest.setSample (ch, i, 0.0f);
                     }
 
-                processChain (r.slots, EventRuntime::numSlots, r.buf, n);
+                processChain (r.slots, r.buf, n, r.off);
                 r.trim.run (r.buf, delayed, n, juce::jmax (0, lat - r.latency()));
                 eventDone (r, r.buf, s0, n, endS);
                 if (audible)
@@ -1292,8 +1671,7 @@ private:
 
     juce::AudioProcessorParameter* pluginParam (Channel& c, const LaneKey& k)
     {
-        if (k.slot < 0 || k.slot >= Channel::numInserts) return nullptr;
-        auto& slot = c.inserts[k.slot];
+        auto* slot = slotAt (c.inserts, k.slot);
         if (slot == nullptr || slot->plugin == nullptr) return nullptr;
         auto& params = slot->plugin->getParameters();
         return k.param >= 0 && k.param < params.size() ? params[k.param] : nullptr;
@@ -1303,7 +1681,7 @@ private:
     {
         if (k.kind == 0) return c.touchGain;
         if (k.kind == 1) return c.touchPan;
-        auto& slot = c.inserts[k.slot];
+        auto* slot = slotAt (c.inserts, k.slot);
         return slot != nullptr && k.param < slot->numTouched && slot->touched[(size_t) k.param];
     }
 
@@ -1378,15 +1756,20 @@ private:
         }
     }
 
-    void process (Channel& c, juce::AudioBuffer<float>& b, int n) { processChain (c.inserts, Channel::numInserts, b, n); }
+    void process (Channel& c, juce::AudioBuffer<float>& b, int n) { processChain (c.inserts, b, n); }
 
-    // inserts in order; the dry signal goes on past one that crashed or is busy
-    void processChain (std::unique_ptr<Insert>* slots, int count, juce::AudioBuffer<float>& b, int n)
+    // inserts in order; the dry signal goes on past one that crashed or is busy. bypass (and taking a plug-in out)
+    // crossfades between dry and processed over 20 ms, so it never clicks; a fully bypassed insert costs nothing
+    template <typename Slots>
+    void processChain (Slots& slots, juce::AudioBuffer<float>& b, int n, bool allOff = false)
     {
-        for (int k = 0; k < count; ++k)
+        for (auto& i : slots)
         {
-            auto& i = slots[k];
-            if (i == nullptr || i->plugin == nullptr || i->bypass || i->crashed)
+            if (i == nullptr || i->plugin == nullptr || i->crashed)
+                continue;
+
+            const float target = i->bypass || i->leaving || allOff ? 0.0f : 1.0f;
+            if (target <= 0.0f && i->wet <= 0.0f)
                 continue;
 
             auto& p = *i->plugin;
@@ -1404,11 +1787,31 @@ private:
             {
                 i->crashed = true;
                 i->bypass = true;
+                i->wet = 0.0f;
                 continue; // the dry signal goes on
             }
 
-            b.copyFrom (0, 0, fx, 0, 0, n);
-            b.copyFrom (1, 0, fx, p.getTotalNumOutputChannels() > 1 ? 1 : 0, 0, n);
+            const int right = p.getTotalNumOutputChannels() > 1 ? 1 : 0;
+            if (target >= 1.0f && i->wet >= 1.0f)
+            {
+                b.copyFrom (0, 0, fx, 0, 0, n);
+                b.copyFrom (1, 0, fx, right, 0, n);
+                continue;
+            }
+
+            const float step = (float) n / (float) juce::jmax (1.0, 0.02 * sampleRate);
+            const float from = i->wet, to = target > from ? juce::jmin (1.0f, from + step) : juce::jmax (0.0f, from - step);
+            for (int s = 0; s < 2; ++s)
+            {
+                auto* d = b.getWritePointer (s);
+                const auto* w = fx.getReadPointer (s == 0 ? 0 : right);
+                for (int k = 0; k < n; ++k)
+                {
+                    const float a = from + (to - from) * (float) k / (float) n;
+                    d[k] += (w[k] - d[k]) * a;
+                }
+            }
+            i->wet = to;
         }
     }
 
@@ -1427,10 +1830,21 @@ private:
     juce::AudioFormatManager formats;
     std::map<juce::String, std::weak_ptr<const Source>> sources;
     std::vector<Channel*> order;
-    juce::AudioBuffer<float> temp, fx, delayed, postRest, postWet;
+    juce::AudioBuffer<float> temp, fx, delayed, postRest, postWet, dryBuf;
+    juce::MidiBuffer instMidi, liveBlock, uiBlock; // instrument notes of the block being rendered; live input
+    struct PendingSwap
+    {
+        Channel* channel = nullptr;
+        int index = 0;
+        std::shared_ptr<std::unique_ptr<Insert>> held;
+        Insert* fading = nullptr;
+        juce::uint32 since = 0;
+    };
+    std::vector<PendingSwap> pendingSwaps; // message thread
+    std::shared_ptr<bool> alive = std::make_shared<bool> (true); // async plug-in loads check it
     int mixLat = 0;
     juce::MidiBuffer midi;
-    int blockSize = 512, trackCount = 0, busCount = 0, clipCounter = 0;
+    int blockSize = 512, clipCounter = 0;
     juce::CriticalSection lock;
     double sampleRate = 44100.0;
     juce::int64 playSamples = 0;
@@ -1461,6 +1875,10 @@ inline bool engineSelfTest()
 {
     Engine e;
     e.prepare (44100.0, 512);
+    bool ok = e.tracks.empty(); // a new project is empty
+    e.add (ChannelKind::audio);
+    e.add (ChannelKind::audio);
+    ok = ok && e.tracks[0]->name == "Audio 1" && e.tracks[1]->name == "Audio 2";
     auto& a = *e.tracks[0];
     auto& b = *e.tracks[1];
 
@@ -1477,24 +1895,26 @@ inline bool engineSelfTest()
     auto level = [&e] (int side) { e.render (512); e.render (512); return e.mix.getSample (side, 256); };
     auto is = [] (float x, float y) { return std::abs (x - y) < 0.001f; };
 
-    bool ok = is (level (0), 0.75f);
+    ok = ok && is (level (0), 0.75f);
     b.mute = true;  ok = ok && is (level (0), 0.5f);
     b.solo = true;  ok = ok && is (level (0), 0.25f);
     b.pan = 1.0f;   ok = ok && is (level (0), 0.0f) && is (level (1), 0.25f);
     b.mute = false; b.solo = false; b.pan = 0.0f;
 
-    auto& bus = e.add (true);
+    auto& bus = e.add (ChannelKind::aux);
+    ok = ok && bus.name == "Aux 1" && bus.isBus;
     e.route (a.output, &bus);
     bus.gain = 0.5f;                                ok = ok && is (level (0), 0.5f);
-    e.route (b.sends[0].target, &bus);
-    b.sends[0].gain = 1.0f;                         ok = ok && is (level (0), 0.625f);
+    e.route (e.ensureSend (b, 0).target, &bus);
+    b.sends[0]->gain = 1.0f;                        ok = ok && is (level (0), 0.625f);
     bus.solo = true;                                ok = ok && is (level (0), 0.375f);
     bus.solo = false; b.invert = true;              ok = ok && is (level (0), -0.125f);
     b.invert = false; b.gain = 0.0f;
-    b.sends[0].pre = true;                          ok = ok && is (level (0), 0.375f);
+    b.sends[0]->pre = true;                         ok = ok && is (level (0), 0.375f);
     e.remove (bus);                                 ok = ok && is (level (0), 0.5f);
 
-    for (auto& slot : a.inserts) slot = std::make_unique<Insert>();
+    for (int k = 0; k < 3; ++k) { auto in = std::make_unique<Insert>(); e.swapInsert (a, k, in); }
+    ok = ok && a.inserts.size() == 3 && slotsUsed (a.inserts) == 3;
     auto* first = a.inserts[0].get();
     e.moveInsert (a, 0, 2);
     ok = ok && a.inserts[2].get() == first;
@@ -1505,6 +1925,11 @@ inline bool engineSelfTest()
     ok = ok && out.get() == first && a.inserts[0] == nullptr;
     e.swapInsert (a, 0, out);
     ok = ok && a.inserts[0].get() == first && out == nullptr;
+    { auto far = std::make_unique<Insert>(); e.swapInsert (a, 9, far); } // a gap is allowed; the list grows
+    ok = ok && a.inserts.size() == 10 && slotsUsed (a.inserts) == 10 && slotAt (a.inserts, 5) == nullptr;
+    { std::unique_ptr<Insert> none; e.swapInsert (a, 9, none); }
+    ok = ok && slotsUsed (a.inserts) == 3;
+    a.inserts.clear();
 
     juce::AudioBuffer<float> off (2, 512);
     e.startOffline();
@@ -1528,6 +1953,85 @@ inline bool engineSelfTest()
     impulse.setSample (0, 0, 1.0f);
     d.run (impulse, late, 8, 3);
     ok = ok && late.getSample (0, 3) == 1.0f && late.getSample (0, 0) == 0.0f;
+
+    // Event FX: a Channel EQ (low shelf -12 dB) in the Pre-Strip chain turns a DC region down by 12 dB; switching the
+    // chain off brings it back (after the crossfade)
+    {
+        a.autoMode = autoOff;
+        e.setPoints (a, LaneKey(), {});
+        a.gain = 1.0f;
+        juce::VST3PluginFormat vst3;
+        e.vstFormat = &vst3;
+        const int id = e.getClips (a)[0].id;
+        auto run = e.openFx (a, id);
+        juce::String error;
+        auto eq = e.makeInsert (vst3, ChannelEq::describe(), error);
+        ok = ok && run != nullptr && eq != nullptr;
+        if (run != nullptr && eq != nullptr)
+        {
+            auto& bands = static_cast<ChannelEq*> (eq->plugin.get())->band;
+            for (auto& band : bands) band.on = false;
+            bands[1].on = true;
+            bands[1].gain = -12.0f;
+            static_cast<ChannelEq*> (eq->plugin.get())->changed = true;
+            e.fxExchange (*run, 0, 0, std::move (eq));
+            e.settleInserts();
+            b.mute = true;
+            e.locate (0.0);
+            for (int i = 0; i < 20; ++i) e.render (512);
+            ok = ok && std::abs (e.mix.getSample (0, 256) - 0.5f * 0.2512f) < 0.01f && hasFx (e.getClips (a)[0]) == false; // setup not saved yet
+            ok = ok && e.refreshFx() && hasFx (e.getClips (a)[0]);
+            e.fxSetOff (*run, 0, true);
+            e.locate (0.0);
+            for (int i = 0; i < 20; ++i) e.render (512);
+            ok = ok && std::abs (e.mix.getSample (0, 256) - 0.5f) < 0.01f;
+            e.refreshFx();
+            const auto setup = e.getClips (a)[0].fx;
+            ok = ok && setup != nullptr && setup->off[0] && setup->chain[0].size() == 1 && setup->chain[1].empty();
+        }
+        e.vstFormat = nullptr;
+        b.mute = false;
+    }
+
+    // an instrument track: a Drum Rack pad (a short DC sample) hit by a note at beat 1 of a MIDI region
+    {
+        a.mute = true;
+        b.mute = true;
+        auto& drums = e.add (ChannelKind::instrument);
+        juce::VST3PluginFormat vst3;
+        juce::String error;
+        auto rack = e.makeInsert (vst3, DrumRack::describe(), error);
+        ok = ok && rack != nullptr;
+        if (rack != nullptr)
+        {
+            auto pad = std::make_shared<Source>();
+            pad->audio.setSize (2, 2000);
+            for (int ch = 0; ch < 2; ++ch) juce::FloatVectorOperations::fill (pad->audio.getWritePointer (ch), 0.5f, 2000);
+            static_cast<DrumRack*> (rack->plugin.get())->setSample (0, pad, juce::File());
+            e.setInstrument (drums, std::move (rack));
+            auto clip = e.makeClip (silentSource ("MIDI"), 0.0);
+            clip.length = 2.0;
+            auto notes = std::make_shared<MidiData>();
+            notes->notes.push_back ({ 1.0, 0.25, DrumRack::firstNote, 1.0f }); // beat 1 = 0.5 s at 120 BPM
+            clip.midi = notes;
+            e.setClips (drums, { clip });
+            e.playing = false;
+            for (int i = 0; i < 4; ++i) e.render (512); // the muted tracks fade out first
+            e.locate (0.0);
+            e.playing = true;
+            float before = 0.0f, at = 0.0f;
+            for (int i = 0; i < 50; ++i)
+            {
+                e.render (512);
+                const double t = e.position.load();
+                if (t < 0.49) before = juce::jmax (before, e.mix.getMagnitude (0, 0, 512));
+                else if (t > 0.5 && t < 0.53) at = juce::jmax (at, e.mix.getMagnitude (0, 0, 512));
+            }
+            ok = ok && before < 1.0e-6f && at > 0.4f;
+        }
+        a.mute = false;
+        b.mute = false;
+    }
 
     e.clear();
     return ok && e.tracks.empty() && e.buses.empty();

@@ -1,5 +1,6 @@
 #pragma once
 #include "Engine.h"
+#include "Fonts.h"
 
 // Reverse Reverb: the region is reversed, run through a reverb, reversed again; the swell that builds up and ends
 // just before the region becomes a new region. an optional rhythmic gate (tremolo / trance gate, not a threshold gate)
@@ -26,9 +27,12 @@ struct RevParams
     juce::PluginDescription vstDesc;
     juce::MemoryBlock vstState;
 
-    // rhythmic gate
+    // rhythmic gate: its speed goes from gateFrom at the start of the swell to gateTo at its end (accelerating or
+    // slowing). the same value at both ends = a steady gate locked to the project grid
     bool gate = false;
-    int rate = 3;                // index into revRates
+    int gateFrom = 1, gateTo = 5; // notes: indexes into revRates (1/8 ... 1/32)
+    double hzFrom = 2.0, hzTo = 12.0;
+    int rate = 3;                // index into revRates (steady gate of older projects)
     bool useHz = false;
     double hz = 4.0;
     float depth = 1.0f;          // 0..1: how far it drops while closed
@@ -66,10 +70,66 @@ inline double revSeconds (const RevParams& p)
     return juce::jmax (0.02, p.useBeats ? revQuarters (p) * 60.0 / juce::jmax (1.0, p.bpm) : p.seconds);
 }
 
-inline double revPeriod (const RevParams& p)
+inline std::pair<double, double> revGateHz (const RevParams& p);
+
+inline double revPeriod (const RevParams& p) // the steady gate's cycle (start speed)
 {
-    return juce::jmax (1.0e-3, p.useHz ? 1.0 / juce::jmax (0.05, p.hz)
-                                       : revRateQuarters[juce::jlimit (0, 6, p.rate)] * 60.0 / juce::jmax (1.0, p.bpm));
+    return 1.0 / juce::jmax (0.05, revGateHz (p).first);
+}
+
+inline double revNoteHz (const RevParams& p, int note)
+{
+    return 1.0 / juce::jmax (1.0e-3, revRateQuarters[juce::jlimit (0, 6, note)] * 60.0 / juce::jmax (1.0, p.bpm));
+}
+
+// gate speed (Hz) at the start and the end of the swell
+inline std::pair<double, double> revGateHz (const RevParams& p)
+{
+    if (p.useHz) return { juce::jlimit (0.1, 40.0, p.hzFrom), juce::jlimit (0.1, 40.0, p.hzTo) };
+    return { revNoteHz (p, p.gateFrom), revNoteHz (p, p.gateTo) };
+}
+
+// the ramping gate over a whole swell of n samples: the speed glides exponentially from the start value to the end value,
+// and the cycles are counted back from the end, so the last cycle closes exactly where the region starts
+inline void gateRampEnvelope (const RevParams& p, double rate, int n, float* out)
+{
+    const auto [f0, f1] = revGateHz (p);
+    const float floorGain = 1.0f - juce::jlimit (0.0f, 1.0f, p.depth), duty = juce::jlimit (0.02f, 1.0f, p.duty);
+    auto coef = [rate] (float ms) { return ms <= 0.01f ? 1.0f : 1.0f - (float) std::exp (-1.0 / ((double) ms * 0.001 * rate)); };
+    const float up = coef (p.attack), down = coef (p.release);
+
+    std::vector<double> phase ((size_t) juce::jmax (1, n)); // cycles left until the end, counted backwards
+    double acc = 0.0;
+    for (int i = n; --i >= 0;)
+    {
+        const double u = n > 1 ? (double) i / (double) (n - 1) : 1.0;
+        acc += f0 * std::pow (f1 / f0, u) / rate;
+        phase[(size_t) i] = acc;
+    }
+
+    float g = -1.0f;
+    for (int i = 0; i < n; ++i)
+    {
+        const double cycle = -phase[(size_t) i] + (double) p.phase;
+        const double whole = std::floor (cycle);
+        const float frac = (float) (cycle - whole);
+        const int step = (int) (((long long) whole % 16 + 16) % 16);
+        float w = 0.0f;
+        if ((! p.steps || p.pattern[step]) && frac < duty)
+        {
+            const float x = frac / duty;
+            w = p.shape == 1 ? std::sin (juce::MathConstants<float>::pi * x) : p.shape == 2 ? x : p.shape == 3 ? 1.0f - x : 1.0f;
+        }
+        const float target = floorGain + (1.0f - floorGain) * w;
+        if (g < 0.0f) g = target;
+        g += (target - g) * (target > g ? up : down);
+        out[i] = g;
+    }
+}
+
+inline bool revGateRamps (const RevParams& p)
+{
+    return p.useHz ? std::abs (p.hzFrom - p.hzTo) > 1.0e-6 : p.gateFrom != p.gateTo;
 }
 
 // gain of the rhythmic gate for n samples that start t0 seconds on the timeline (so it stays on the grid)
@@ -103,8 +163,10 @@ inline void gateEnvelope (const RevParams& p, double t0, double rate, int n, flo
 }
 
 // the reverb on a stereo buffer, in place: the built-in one, or a VST3 effect (offline, in blocks)
+// live: the plug-in instance whose window is open (its settings are used exactly as they are now); otherwise a fresh
+// instance is made from the saved description and state
 inline bool revProcess (const RevParams& p, juce::AudioBuffer<float>& b, double rate, juce::AudioPluginFormat* format,
-                        juce::String& error)
+                        juce::String& error, juce::AudioPluginInstance* live = nullptr)
 {
     if (! p.useVst)
     {
@@ -122,15 +184,21 @@ inline bool revProcess (const RevParams& p, juce::AudioBuffer<float>& b, double 
         return true;
     }
 
-    if (format == nullptr || p.vstDesc.name.isEmpty())
+    if (live == nullptr && (format == nullptr || p.vstDesc.name.isEmpty()))
     {
-        error = "Pick a VST3 reverb first.";
+        error = tr ("Önce bir VST3 reverb seçin.");
         return false;
     }
 
     constexpr int block = 512;
-    auto plugin = format->createInstanceFromDescription (p.vstDesc, rate, block, error);
-    if (plugin == nullptr) return false;
+    std::unique_ptr<juce::AudioPluginInstance> owned;
+    if (live == nullptr)
+    {
+        owned = format->createInstanceFromDescription (p.vstDesc, rate, block, error);
+        if (owned == nullptr) return false;
+    }
+    auto* plugin = live != nullptr ? live : owned.get();
+    const juce::ScopedLock pluginLock (plugin->getCallbackLock());
 
     auto layout = plugin->getBusesLayout();
     if (! layout.inputBuses.isEmpty())  layout.inputBuses.getReference (0) = juce::AudioChannelSet::stereo();
@@ -138,8 +206,10 @@ inline bool revProcess (const RevParams& p, juce::AudioBuffer<float>& b, double 
     plugin->setBusesLayout (layout);
     plugin->setRateAndBufferSizeDetails (rate, block);
     plugin->setNonRealtime (true);
-    if (p.vstState.getSize() > 0) plugin->setStateInformation (p.vstState.getData(), (int) p.vstState.getSize());
+    if (live == nullptr && p.vstState.getSize() > 0) plugin->setStateInformation (p.vstState.getData(), (int) p.vstState.getSize());
     plugin->prepareToPlay (rate, block);
+    plugin->reset();
+    struct Done { juce::AudioPluginInstance* p; ~Done() { p->setNonRealtime (false); p->reset(); } } done { plugin };
 
     const int n = b.getNumSamples(), lat = juce::jmax (0, plugin->getLatencySamples());
     const int blocks = (n + lat + block - 1) / block;
@@ -171,7 +241,7 @@ inline bool revProcess (const RevParams& p, juce::AudioBuffer<float>& b, double 
 // reverse the region, reverb it with room to ring, reverse again, keep the part before the region.
 // that part builds up and ends (pre-delay ms) before the region starts; the gate is applied last
 inline bool renderReverseReverb (const RevParams& p, const Clip& origin, juce::AudioPluginFormat* format, RevOut& out,
-                                 juce::String& error)
+                                 juce::String& error, juce::AudioPluginInstance* live = nullptr)
 {
     const double rate = origin.src->rate;
     Clip c = origin;
@@ -190,7 +260,7 @@ inline bool renderReverseReverb (const RevParams& p, const Clip& origin, juce::A
     for (int ch = 0; ch < 2; ++ch)
         for (int i = 0; i < n; ++i) b.setSample (ch, i, out.dry.getSample (ch, n - 1 - i));
 
-    if (! revProcess (p, b, rate, format, error)) return false;
+    if (! revProcess (p, b, rate, format, error, live)) return false;
 
     // back to normal time; the reverb output is delayed by the pre-delay first, which leaves a gap before the region
     juce::AudioBuffer<float> r (2, total);
@@ -223,7 +293,8 @@ inline bool renderReverseReverb (const RevParams& p, const Clip& origin, juce::A
     if (p.gate)
     {
         std::vector<float> env ((size_t) len);
-        gateEnvelope (p, start, rate, len, env.data());
+        if (revGateRamps (p)) gateRampEnvelope (p, rate, len, env.data()); // accelerating / slowing, ends on the region
+        else gateEnvelope (p, start, rate, len, env.data());               // steady, on the project grid
         for (int ch = 0; ch < 2; ++ch)
         {
             auto* x = out.wet.getWritePointer (ch);
@@ -260,12 +331,21 @@ inline bool revSelfTest()
 
     p.gate = true; // 1/4 at 120 BPM: open for the first half of every 0.5 s
     p.rate = 0;
+    p.gateFrom = p.gateTo = 0;
     p.depth = 1.0f;
     p.duty = 0.5f;
     p.attack = p.release = 0.0f;
     std::vector<float> env (44100);
     gateEnvelope (p, 0.0, 44100.0, 44100, env.data());
     ok = ok && env[1000] > 0.99f && env[16000] < 0.01f && env[24000] > 0.99f;
+
+    // ramping gate: slow at the start, fast at the end, and a cycle closes at the very end
+    p.gateFrom = 0;  // 1/4
+    p.gateTo = 5;    // 1/32
+    std::vector<float> ramp (44100);
+    gateRampEnvelope (p, 44100.0, 44100, ramp.data());
+    auto edges = [&ramp] (int from, int to) { int e = 0; for (int i = from + 1; i < to; ++i) e += (ramp[(size_t) i] > 0.5f) != (ramp[(size_t) i - 1] > 0.5f); return e; };
+    ok = ok && edges (0, 11025) < edges (33075, 44100) && ramp[44099] < 0.01f;
 
     c.start = 0.0;
     return ok && ! renderReverseReverb (p, c, nullptr, out, error);
@@ -342,6 +422,10 @@ namespace revio
             o->setProperty ("vstState", p.vstState.toBase64Encoding());
         }
         o->setProperty ("gate", p.gate);
+        o->setProperty ("gateFrom", p.gateFrom);
+        o->setProperty ("gateTo", p.gateTo);
+        o->setProperty ("hzFrom", p.hzFrom);
+        o->setProperty ("hzTo", p.hzTo);
         o->setProperty ("rate", p.rate);
         o->setProperty ("useHz", p.useHz);
         o->setProperty ("hz", p.hz);
@@ -387,6 +471,11 @@ namespace revio
         p.rate = juce::jlimit (0, 6, (int) v.getProperty ("rate", 3));
         p.useHz = (bool) v.getProperty ("useHz", false);
         p.hz = juce::jlimit (0.1, 40.0, (double) v.getProperty ("hz", 4.0));
+        // older projects had one steady speed: both ends get it
+        p.gateFrom = juce::jlimit (0, 6, (int) v.getProperty ("gateFrom", p.rate));
+        p.gateTo = juce::jlimit (0, 6, (int) v.getProperty ("gateTo", p.rate));
+        p.hzFrom = juce::jlimit (0.1, 40.0, (double) v.getProperty ("hzFrom", p.hz));
+        p.hzTo = juce::jlimit (0.1, 40.0, (double) v.getProperty ("hzTo", p.hz));
         p.depth = (float) (double) v.getProperty ("depth", 1.0);
         p.duty = (float) (double) v.getProperty ("duty", 0.5);
         p.shape = juce::jlimit (0, 3, (int) v.getProperty ("shape", 0));

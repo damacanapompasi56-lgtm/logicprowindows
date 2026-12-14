@@ -16,36 +16,55 @@ namespace project
 
     inline var fxToVar (const EventSetup& fx)
     {
-        juce::Array<var> slots;
-        for (auto& s : fx.slots)
-        {
-            if (s.desc.name.isEmpty()) { slots.add (var()); continue; }
-            auto* so = new juce::DynamicObject();
-            so->setProperty ("desc", s.desc.createXml()->toString());
-            so->setProperty ("state", s.state.toBase64Encoding());
-            so->setProperty ("bypass", s.bypass);
-            slots.add (var (so));
-        }
         auto* o = new juce::DynamicObject();
-        o->setProperty ("post", fx.post);
-        o->setProperty ("slots", slots);
+        for (int k = 0; k < 2; ++k)
+        {
+            juce::Array<var> slots;
+            for (auto& s : fx.chain[k])
+            {
+                if (s.desc.name.isEmpty()) { slots.add (var()); continue; }
+                auto* so = new juce::DynamicObject();
+                so->setProperty ("desc", s.desc.createXml()->toString());
+                so->setProperty ("state", s.state.toBase64Encoding());
+                so->setProperty ("bypass", s.bypass);
+                slots.add (var (so));
+            }
+            o->setProperty (k == 0 ? "pre" : "post", slots);
+            o->setProperty (k == 0 ? "preOff" : "postOff", fx.off[k]);
+        }
         return var (o);
     }
 
+    // also reads older projects: one chain ("slots") switched to Pre- or Post-Strip ("post")
     inline std::shared_ptr<const EventSetup> fxFromVar (const var& v)
     {
         auto fx = std::make_shared<EventSetup>();
-        fx->post = (bool) v.getProperty ("post", false);
-        const auto list = v.getProperty ("slots", var());
-        if (auto* a = list.getArray())
-            for (int i = 0; i < juce::jmin (EventSetup::numSlots, a->size()); ++i)
-            {
-                const auto& sv = a->getReference (i);
-                auto xml = juce::parseXML (sv.getProperty ("desc", var()).toString());
-                if (xml == nullptr || ! fx->slots[i].desc.loadFromXml (*xml)) continue;
-                fx->slots[i].state.fromBase64Encoding (sv.getProperty ("state", var()).toString());
-                fx->slots[i].bypass = (bool) sv.getProperty ("bypass", false);
-            }
+        auto readSlots = [] (const var& list, std::vector<EventSetup::Slot>& into)
+        {
+            if (auto* a = list.getArray())
+                for (auto& sv : *a)
+                {
+                    EventSetup::Slot slot;
+                    auto xml = juce::parseXML (sv.getProperty ("desc", var()).toString());
+                    if (xml != nullptr && slot.desc.loadFromXml (*xml))
+                    {
+                        slot.state.fromBase64Encoding (sv.getProperty ("state", var()).toString());
+                        slot.bypass = (bool) sv.getProperty ("bypass", false);
+                    }
+                    into.push_back (slot);
+                }
+        };
+        if (v.hasProperty ("slots")) // older format
+            readSlots (v.getProperty ("slots", var()), fx->chain[(bool) v.getProperty ("post", false) ? 1 : 0]);
+        else
+        {
+            if (v.getProperty ("post", var()).isArray()) readSlots (v.getProperty ("post", var()), fx->chain[1]);
+            readSlots (v.getProperty ("pre", var()), fx->chain[0]);
+            fx->off[0] = (bool) v.getProperty ("preOff", false);
+            fx->off[1] = (bool) v.getProperty ("postOff", false);
+        }
+        for (auto& ch : fx->chain)
+            while (! ch.empty() && ch.back().desc.name.isEmpty()) ch.pop_back();
         return fx;
     }
 
@@ -54,6 +73,8 @@ namespace project
         auto* o = new juce::DynamicObject();
         var v (o);
         o->setProperty ("name", c.name);
+        o->setProperty ("kind", (int) c.kind);
+        o->setProperty ("height", c.height);
         o->setProperty ("colour", c.colour.toString());
         o->setProperty ("gain", (double) c.gain.load());
         o->setProperty ("pan", (double) c.pan.load());
@@ -66,14 +87,39 @@ namespace project
 
         o->setProperty ("input", c.inputSel.load());
         o->setProperty ("auto", c.autoMode.load());
+        o->setProperty ("midiChannel", c.midiChannel.load());
+        if (c.instrument != nullptr && c.instrument->plugin != nullptr)
+        {
+            juce::MemoryBlock state;
+            c.instrument->plugin->getStateInformation (state);
+            auto* io = new juce::DynamicObject();
+            io->setProperty ("desc", c.instrument->plugin->getPluginDescription().createXml()->toString());
+            io->setProperty ("state", state.toBase64Encoding());
+            o->setProperty ("instrument", var (io));
+        }
 
         juce::Array<var> regions, lanes;
         for (auto& clip : e.getClips (c))
         {
             const auto source = clip.original()->file;
             auto* co = new juce::DynamicObject();
-            co->setProperty ("file", source.getFullPathName());
-            co->setProperty ("fileRel", source.getRelativePathFrom (dir)); // fallback if the project folder moves
+            if (clip.midi != nullptr) // notes as beat, length, pitch, velocity, ...
+            {
+                juce::Array<var> notes;
+                for (auto& nt : clip.midi->notes)
+                {
+                    notes.add (nt.beat);
+                    notes.add (nt.len);
+                    notes.add (nt.pitch);
+                    notes.add ((double) nt.vel);
+                }
+                co->setProperty ("midi", notes);
+            }
+            else
+            {
+                co->setProperty ("file", source.getFullPathName());
+                co->setProperty ("fileRel", source.getRelativePathFrom (dir)); // fallback if the project folder moves
+            }
             co->setProperty ("start", clip.start);
             co->setProperty ("offset", clip.offset);
             co->setProperty ("length", clip.length);
@@ -90,6 +136,8 @@ namespace project
             co->setProperty ("semis", (double) clip.semis);
             co->setProperty ("mute", clip.mute);
             co->setProperty ("lock", clip.lock);
+            co->setProperty ("speedIn", clip.speedIn);
+            co->setProperty ("speedOut", clip.speedOut);
             if (clip.rev != nullptr) co->setProperty ("rev", revio::toVar (*clip.rev));
             const auto fx = clip.run != nullptr ? e.snapshotFx (*clip.run) : clip.fx;
             if (fx != nullptr) co->setProperty ("fx", fxToVar (*fx));
@@ -118,8 +166,9 @@ namespace project
         o->setProperty ("lanes", lanes);
 
         juce::Array<var> sends, inserts;
-        for (auto& s : c.sends)
+        for (auto& sp : c.sends)
         {
+            auto& s = *sp;
             auto* so = new juce::DynamicObject();
             so->setProperty ("target", busIndex (e, s.target));
             so->setProperty ("gain", (double) s.gain.load());
@@ -153,7 +202,7 @@ namespace project
         for (auto& c : e.tracks) tracks.add (describe (e, *c, dir));
         for (auto& c : e.buses)  buses.add (describe (e, *c, dir));
 
-        o->setProperty ("format", "MixDesk");
+        o->setProperty ("format", PROJECT_FORMAT);
         o->setProperty ("version", 2);
         o->setProperty ("bpm", e.bpm.load());
         o->setProperty ("beats", e.beats.load());
@@ -161,6 +210,15 @@ namespace project
         o->setProperty ("tracks", tracks);
         o->setProperty ("buses", buses);
         o->setProperty ("master", describe (e, e.master, dir));
+        juce::Array<var> marks;
+        for (auto& m : e.markers)
+        {
+            auto* mo = new juce::DynamicObject();
+            mo->setProperty ("t", m.t);
+            mo->setProperty ("name", m.name);
+            marks.add (var (mo));
+        }
+        o->setProperty ("markers", marks);
         return root;
     }
 
@@ -172,10 +230,14 @@ namespace project
         e.bpm = juce::jlimit (20.0, 300.0, (double) root.getProperty ("bpm", 120.0));
         e.beats = juce::jlimit (1, 32, (int) root.getProperty ("beats", 4));
         e.unit = juce::jlimit (1, 32, (int) root.getProperty ("unit", 4));
+        if (auto* marks = root.getProperty ("markers", var()).getArray())
+            for (auto& mv : *marks)
+                e.markers.push_back ({ (double) mv.getProperty ("t", 0.0), mv.getProperty ("name", "").toString() });
 
         auto restore = [&] (Channel& c, const var& v)
         {
             c.name = v.getProperty ("name", c.name).toString();
+            c.height = juce::jlimit (36, 400, (int) v.getProperty ("height", 76));
             c.colour = juce::Colour::fromString (v.getProperty ("colour", c.colour.toString()).toString());
             c.gain = (float) (double) v.getProperty ("gain", 1.0);
             c.pan = (float) (double) v.getProperty ("pan", 0.0);
@@ -186,6 +248,22 @@ namespace project
             c.group = juce::jlimit (0, 8, (int) v.getProperty ("group", 0));
 
             c.inputSel = juce::jlimit (0, 2, (int) v.getProperty ("input", 0));
+            c.midiChannel = juce::jlimit (1, 16, (int) v.getProperty ("midiChannel", 1));
+            if (const auto iv = v.getProperty ("instrument", var()); iv.isObject())
+            {
+                juce::PluginDescription d;
+                auto xml = juce::parseXML (iv.getProperty ("desc", var()).toString());
+                if (xml != nullptr && d.loadFromXml (*xml))
+                {
+                    juce::MemoryBlock state;
+                    state.fromBase64Encoding (iv.getProperty ("state", var()).toString());
+                    juce::String error;
+                    if (auto inst = e.makeInsert (format, d, error, state.getSize() > 0 ? &state : nullptr))
+                        e.setInstrument (c, std::move (inst));
+                    else
+                        problems.add (tr ("Enstrüman ") + d.name + " (" + c.name + "): " + error);
+                }
+            }
 
             const auto regions = v.getProperty ("clips", var());
             if (auto* a = regions.getArray())
@@ -194,7 +272,32 @@ namespace project
                 for (auto& cv : *a)
                 {
                     const auto path = cv.getProperty ("file", var()).toString();
-                    if (path.isEmpty()) continue;
+                    std::shared_ptr<MidiData> notes;
+                    if (auto* m = cv.getProperty ("midi", var()).getArray())
+                    {
+                        notes = std::make_shared<MidiData>();
+                        for (int i = 0; i + 3 < m->size(); i += 4)
+                            notes->notes.push_back ({ (double) m->getReference (i), (double) m->getReference (i + 1),
+                                                      juce::jlimit (0, 127, (int) m->getReference (i + 2)),
+                                                      (float) (double) m->getReference (i + 3) });
+                        notes->sort();
+                    }
+                    if (path.isEmpty() && notes == nullptr) continue;
+                    if (notes != nullptr)
+                    {
+                        auto clip = e.makeClip (silentSource ("MIDI"), 0.0);
+                        clip.midi = notes;
+                        clip.start = (double) cv.getProperty ("start", 0.0);
+                        clip.offset = (double) cv.getProperty ("offset", 0.0);
+                        clip.length = (double) cv.getProperty ("length", 1.0);
+                        clip.span = (double) cv.getProperty ("span", 0.0);
+                        clip.name = cv.getProperty ("name", "").toString();
+                        clip.colour = juce::Colour::fromString (cv.getProperty ("colour", "0").toString());
+                        clip.mute = (bool) cv.getProperty ("mute", false);
+                        clip.lock = (bool) cv.getProperty ("lock", false);
+                        clips.push_back (clip);
+                        continue;
+                    }
 
                     auto f = juce::File (path);
                     if (! f.existsAsFile())
@@ -228,6 +331,8 @@ namespace project
                     clip.semis = (float) juce::jlimit (-24.0, 24.0, (double) cv.getProperty ("semis", 0.0));
                     clip.mute = (bool) cv.getProperty ("mute", false);
                     clip.lock = (bool) cv.getProperty ("lock", false);
+                    clip.speedIn = (bool) cv.getProperty ("speedIn", false);
+                    clip.speedOut = (bool) cv.getProperty ("speedOut", false);
                     e.conform (clip);
                     if (cv.hasProperty ("rev")) clip.rev = revio::fromVar (e, cv.getProperty ("rev", var()), src->file);
                     if (cv.hasProperty ("fx")) clip.fx = fxFromVar (cv.getProperty ("fx", var()));
@@ -253,7 +358,7 @@ namespace project
 
             const auto list = v.getProperty ("inserts", var());
             if (auto* a = list.getArray())
-                for (int i = 0; i < juce::jmin (Channel::numInserts, a->size()); ++i)
+                for (int i = 0; i < a->size(); ++i)
                 {
                     const auto& iv = a->getReference (i);
                     if (! iv.isObject()) continue;
@@ -286,7 +391,13 @@ namespace project
         auto create = [&] (bool bus, const var& list)
         {
             if (auto* a = list.getArray())
-                for (auto& v : *a) restore (e.add (bus), v);
+                for (auto& v : *a)
+                {
+                    // older projects have no kind: their buses were aux channels, their tracks audio
+                    auto kind = (ChannelKind) juce::jlimit (0, 3, (int) v.getProperty ("kind", bus ? 2 : 0));
+                    if (bus != (kind == ChannelKind::aux || kind == ChannelKind::bus)) kind = bus ? ChannelKind::aux : ChannelKind::audio;
+                    restore (e.add (kind), v);
+                }
         };
         create (true, busList);
         create (false, trackList);
@@ -308,10 +419,10 @@ namespace project
 
             const auto sends = v.getProperty ("sends", var());
             if (auto* a = sends.getArray())
-                for (int i = 0; i < juce::jmin (Channel::numSends, a->size()); ++i)
+                for (int i = 0; i < a->size(); ++i)
                 {
                     const auto& sv = a->getReference (i);
-                    auto& s = c.sends[i];
+                    auto& s = e.ensureSend (c, i);
                     e.route (s.target, pick (sv.getProperty ("target", -1)));
                     s.gain = (float) (double) sv.getProperty ("gain", 0.25);
                     s.pre = (bool) sv.getProperty ("pre", false);
@@ -337,7 +448,8 @@ inline bool projectSelfTest()
 {
     Engine e;
     e.prepare (44100.0, 512);
-    auto& bus = e.add (true);
+    for (int i = 0; i < 8; ++i) e.add (ChannelKind::audio);
+    auto& bus = e.add (ChannelKind::bus);
     bus.name = "Drums";
     const auto tmp = juce::File::getSpecialLocation (juce::File::tempDirectory);
     juce::TemporaryFile wavFile (".wav"); // a region, a lane and the tempo must survive the round trip
@@ -358,7 +470,7 @@ inline bool projectSelfTest()
     region.offset = 0.01;
     region.length = 0.05;
     auto fx = std::make_shared<EventSetup>();
-    fx->post = true;
+    fx->off[1] = true;
     region.fx = fx;
     e.setClips (*e.tracks[2], { region });
     e.setPoints (*e.tracks[2], LaneKey { 1, 0, 0 }, { { 0.0, -1.0f }, { 4.0, 1.0f } }, "Pan");
@@ -375,27 +487,56 @@ inline bool projectSelfTest()
     kick.invert = true;
     kick.group = 3;
     e.route (kick.output, &bus);
-    auto& send = e.tracks[0]->sends[2];
+    auto& send = e.ensureSend (*e.tracks[0], 2);
     e.route (send.target, &bus);
     send.gain = 0.125f;
     send.pre = true;
+
+    // an instrument track with the Drum Rack and a MIDI region
+    auto& inst = e.add (ChannelKind::instrument);
+    inst.midiChannel = 10;
+    {
+        juce::VST3PluginFormat f;
+        juce::String error;
+        if (auto rack = e.makeInsert (f, DrumRack::describe(), error))
+        {
+            static_cast<DrumRack*> (rack->plugin.get())->pads[2].name = "Rim";
+            e.setInstrument (inst, std::move (rack));
+        }
+        auto clip = e.makeClip (silentSource ("MIDI"), 1.0);
+        clip.length = 2.0;
+        auto notes = std::make_shared<MidiData>();
+        notes->notes.push_back ({ 0.0, 0.25, 36, 0.9f });
+        notes->notes.push_back ({ 1.5, 0.5, 38, 0.6f });
+        clip.midi = notes;
+        e.setClips (inst, { clip });
+    }
 
     const auto text = juce::JSON::toString (project::save (e, tmp));
     juce::VST3PluginFormat format;
     const auto problems = project::load (e, format, juce::JSON::parse (text), tmp);
 
     auto& k = *e.tracks[1];
-    auto& s = e.tracks[0]->sends[2];
+    auto& s = *e.tracks[0]->sends[2];
     const auto clips = e.getClips (*e.tracks[2]);
     const auto pts = e.getPoints (*e.tracks[2], LaneKey { 1, 0, 0 });
     const bool saved = clips.size() == 1 && std::abs (clips[0].start - 2.0) < 1.0e-9
                     && std::abs (clips[0].offset - 0.01) < 1.0e-9 && std::abs (clips[0].length - 0.05) < 1.0e-9
-                    && clips[0].fx != nullptr && clips[0].fx->post
+                    && clips[0].fx != nullptr && clips[0].fx->off[1] && ! clips[0].fx->off[0]
                     && pts.size() == 2 && std::abs (pts[1].v - 1.0f) < 1.0e-6f && e.tracks[2]->autoMode == autoRead
                     && e.bpm == 90.0 && e.beats == 3 && e.unit == 8;
 
-    return saved && problems.isEmpty() && e.tracks.size() == 8 && e.buses.size() == 1 && e.buses[0]->name == "Drums"
+    auto& inst2 = *e.tracks.back();
+    const auto midiClips = e.getClips (inst2);
+    const auto* rack2 = inst2.instrument != nullptr ? dynamic_cast<DrumRack*> (inst2.instrument->plugin.get()) : nullptr;
+    const bool midiOk = inst2.kind == ChannelKind::instrument && inst2.midiChannel == 10 && rack2 != nullptr
+                     && rack2->pads[2].name == "Rim" && midiClips.size() == 1 && midiClips[0].midi != nullptr
+                     && midiClips[0].midi->notes.size() == 2 && midiClips[0].midi->notes[1].pitch == 38
+                     && std::abs (midiClips[0].midi->notes[1].vel - 0.6f) < 1.0e-6f && std::abs (midiClips[0].length - 2.0) < 1.0e-9;
+
+    return saved && midiOk && problems.isEmpty() && e.tracks.size() == 9 && e.buses.size() == 1 && e.buses[0]->name == "Drums"
+        && e.buses[0]->kind == ChannelKind::bus
         && k.name == "Kick" && k.gain == 0.5f && k.pan == -0.5f && k.mute && k.invert && k.group == 3 && ! k.solo
         && k.output == e.buses[0].get() && s.target == e.buses[0].get() && s.gain == 0.125f && s.pre
-        && e.tracks[0]->output == nullptr && e.tracks[0]->sends[0].target == nullptr;
+        && e.tracks[0]->output == nullptr && e.tracks[0]->sends[0]->target == nullptr;
 }

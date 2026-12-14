@@ -3,8 +3,8 @@
 class App : public juce::JUCEApplication
 {
 public:
-    const juce::String getApplicationName() override    { return "MixDesk"; }
-    const juce::String getApplicationVersion() override { return "0.2.0"; }
+    const juce::String getApplicationName() override    { return APP_NAME; }
+    const juce::String getApplicationVersion() override { return APP_VERSION; }
 
     void initialise (const juce::String& commandLine) override
     {
@@ -19,7 +19,19 @@ public:
 
         if (commandLine.contains ("--selftest"))
         {
-            setApplicationReturnValue (engineSelfTest() && projectSelfTest() && revSelfTest() ? 0 : 1);
+            bool all = true;
+            auto run = [&all] (const char* name, bool ok)
+            {
+                std::printf ("selftest %-8s %s\n", name, ok ? "ok" : "FAILED");
+                all = all && ok;
+            };
+            run ("fonts", fontSelfTest());
+            run ("clips", clipSelfTest());
+            run ("engine", engineSelfTest());
+            run ("project", projectSelfTest());
+            run ("reverse", revSelfTest());
+            std::fflush (stdout);
+            setApplicationReturnValue (all ? 0 : 1);
             quit();
             return;
         }
@@ -40,12 +52,13 @@ public:
         window.reset();
         juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
         look.reset();
+        Fonts::shutdown();
     }
 
 private:
     struct Window : juce::DocumentWindow
     {
-        Window() : DocumentWindow ("MixDesk", theme::bg, allButtons)
+        Window() : DocumentWindow (APP_NAME, theme::bg, allButtons)
         {
             setUsingNativeTitleBar (true);
             mixer = new Mixer();

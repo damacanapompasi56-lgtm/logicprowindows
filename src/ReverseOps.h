@@ -41,17 +41,13 @@ inline void Timeline::openReverse (const Clip& c)
     juce::StringArray names;
     for (auto* r : rows) names.add (r->ch->name);
 
+    // not modal: the VST3 reverb's own window opens on top of it and stays usable
     juce::Component::SafePointer<Timeline> safe (this);
-    juce::DialogWindow::LaunchOptions o;
-    o.content.setOwned (new ReverseDialog (engine, library, origin, p, names, rows.indexOf (row),
-                                           [safe, origin, existing] (const RevParams& np, int track)
-                                           {
-                                               if (safe != nullptr) safe->applyReverse (np, origin, existing, track);
-                                           }));
-    o.dialogTitle = "Reverse Reverb";
-    o.dialogBackgroundColour = theme::panel;
-    o.resizable = false;
-    o.launchAsync();
+    new ToolWindow ("Reverse Reverb", new ReverseDialog (engine, library, origin, p, names, rows.indexOf (row),
+                                                         [safe, origin, existing] (const RevParams& np, int track)
+                                                         {
+                                                             if (safe != nullptr) safe->applyReverse (np, origin, existing, track);
+                                                         }));
 }
 
 inline void Timeline::applyReverse (const RevParams& p, const Clip& origin, int existingId, int targetRow)
@@ -102,16 +98,21 @@ inline void Timeline::applyReverse (const RevParams& p, const Clip& origin, int 
 
 inline void Timeline::mouseDoubleClick (const juce::MouseEvent& e)
 {
-    if (tool == scissors || e.mods.isPopupMenu() || e.x < headW || e.x >= headW + areaW() || e.y < rulerH
+    if (activeTool() == scissors || e.mods.isPopupMenu() || e.x < headW || e.x >= headW + areaW() || e.y < rulerH
         || e.y >= rulerH + areaH())
         return;
 
     auto* r = rowAtY (e.y);
-    if (r == nullptr || (r->open && e.y >= rulerH + r->y - scrollY + trackH)) return;
+    if (r == nullptr || (r->open && e.y >= laneTop (*r))) return;
     const Clip* c = clipAt (*r, e.x);
-    if (c == nullptr) return;
+    if (c == nullptr) // an instrument track: a new one-bar MIDI region here
+    {
+        if (r->ch->kind == ChannelKind::instrument) newMidiRegion (*r, juce::jmax (0.0, std::floor (tOf (e.x) / gridStep()) * gridStep()));
+        return;
+    }
+    if (c->midi != nullptr) { openMidiEditor (c->id); return; }
 
-    const bool onBadge = hasFx (*c) && fxBadge (clipRect (rulerH + r->y - scrollY, *c)).contains (e.getPosition());
+    const bool onBadge = hasFx (*c) && fxBadge (clipRect (*r, *c)).contains (e.getPosition());
     if (! onBadge && revOf (*c) != nullptr) openReverse (*c);
     else if (hasFx (*c)) openEventFx (c->id);
 }

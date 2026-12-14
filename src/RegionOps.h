@@ -97,7 +97,7 @@ inline void Timeline::joinSelected()
         std::sort (list.begin(), list.end(), [] (const Clip& a, const Clip& b) { return a.start < b.start; });
         std::vector<Clip> parts;
         for (size_t i = 0; i < list.size(); ++i)
-            if (chosen (list[i]) || (single && i > 0 && chosen (list[i - 1]) && ! list[i].lock))
+            if ((chosen (list[i]) || (single && i > 0 && chosen (list[i - 1]) && ! list[i].lock)) && list[i].midi == nullptr)
                 parts.push_back (list[i]);
         if (parts.size() < 2) return false;
 
@@ -538,22 +538,77 @@ inline void Timeline::fadeDialog()
          });
 }
 
+// one big knob for semitones, a small one for cents (RegionDialogs.h)
 inline void Timeline::transposeDialog()
 {
     const auto now = selection (true);
     if (now.empty()) return;
-    ask ("Transpose", [&] (juce::AlertWindow& w)
-         {
-             const int semi = (int) now[0].semis;
-             w.addTextEditor ("semi", juce::String (semi), "Semitones (-24..24)");
-             w.addTextEditor ("cents", juce::String (juce::roundToInt ((now[0].semis - (float) semi) * 100.0f)), "Cents");
-         },
-         [this] (juce::AlertWindow& w)
-         {
-             const float semis = juce::jlimit (-24.0f, 24.0f, w.getTextEditorContents ("semi").getFloatValue()
-                                                                  + w.getTextEditorContents ("cents").getFloatValue() / 100.0f);
-             edit ([this, semis] (Clip& c) { c.semis = semis; engine.conform (c); });
-         });
+    auto* view = new TransposeView (now[0].semis);
+    juce::Component::SafePointer<Timeline> safe (this);
+    view->onApply = [safe] (float semis)
+    {
+        if (safe == nullptr) return;
+        semis = juce::jlimit (-24.0f, 24.0f, semis);
+        safe->edit ([safe, semis] (Clip& c) { c.semis = semis; safe->engine.conform (c); });
+    };
+    new ToolWindow ("Transpose", view);
+}
+
+// Strip Silence (RegionDialogs.h): the window previews on the first selected region, Apply works on all of them
+inline void Timeline::silenceDialog()
+{
+    const auto now = selection (true);
+    if (now.empty()) return;
+    auto* view = new SilenceView (now.front(), silenceParams);
+    juce::Component::SafePointer<Timeline> safe (this);
+    view->onApply = [safe] (const SilenceView::Params& p) { if (safe != nullptr) safe->stripSilence (p); };
+    new ToolWindow (tr ("Boşlukları Sil"), view);
+}
+
+// every selected region becomes one region per sound; the silent parts between them go (one undo step). the audio
+// stays where it was in time; short fades on the new edges avoid clicks
+inline void Timeline::stripSilence (const SilenceView::Params& p)
+{
+    silenceParams = p;
+    std::set<int> made;
+    const std::function<int()> newId = [this] { return engine.nextId(); };
+    change ([&] (size_t, std::vector<Clip>& list)
+    {
+        std::vector<Clip> out;
+        bool any = false;
+        for (auto& c : list)
+        {
+            if (! chosen (c) || c.looped()) { out.push_back (c); continue; }
+            Clip dry = c;
+            dry.start = 0.0;
+            dry.mute = false;
+            const auto audio = renderClips ({ dry }, 0.0, dry.total(), c.src->rate);
+            const auto parts = findSounds (audio, c.src->rate, p.threshold, p.minSilence, p.pre, p.post);
+            if (parts.size() == 1 && parts[0].first <= 1.0e-4 && parts[0].second >= c.total() - 1.0e-4) { out.push_back (c); continue; }
+
+            any = true;
+            for (size_t k = 0; k < parts.size(); ++k)
+            {
+                const double a = parts[k].first, b = parts[k].second;
+                const bool first = k == 0 && a < 1.0e-4, last = k + 1 == parts.size() && b >= c.total() - 1.0e-4;
+                Clip s = c;
+                s.id = k == 0 ? c.id : newId();
+                s.start = c.start + a;
+                s.offset = c.offset + a;
+                s.length = b - a;
+                s.fadeIn = first ? juce::jmin (c.fadeIn, s.length) : juce::jmin (0.005, s.length * 0.5);
+                s.fadeOut = last ? juce::jmin (c.fadeOut, s.length) : juce::jmin (0.01, s.length * 0.5);
+                if (! first) { s.curveIn = 0; s.speedIn = false; }
+                if (! last) { s.curveOut = 0; s.speedOut = false; }
+                out.push_back (s);
+                made.insert (s.id);
+            }
+        }
+        if (any) list = std::move (out);
+        return any;
+    });
+    if (! made.empty()) picked = made;
+    repaint();
 }
 
 inline void Timeline::stretchDialog()
@@ -592,14 +647,16 @@ inline void Timeline::tempoDialog()
 
 // --- menu and keys ---
 
-inline void Timeline::showMenu (bool onClip, double cursor)
+inline void Timeline::showMenu (bool onClip, double cursor, int fadeZone)
 {
-    auto add = [] (juce::PopupMenu& menu, const juce::String& text, const juce::String& keys, std::function<void()> action,
-                   bool enabled = true, bool ticked = false)
+    if (onClip && fadeZone != 0) { fadeMenu (fadeZone); return; }
+
+    auto add = [this] (juce::PopupMenu& menu, const juce::String& text, int cmdId, std::function<void()> action,
+                       bool enabled = true, bool ticked = false)
     {
         juce::PopupMenu::Item item (text);
         item.itemID = -1;
-        item.shortcutKeyDescription = keys;
+        if (cmdId != 0 && shortcuts != nullptr) item.shortcutKeyDescription = shortcuts->keyText (cmdId);
         item.action = std::move (action);
         item.isEnabled = enabled;
         item.isTicked = ticked;
@@ -610,15 +667,23 @@ inline void Timeline::showMenu (bool onClip, double cursor)
     static const std::pair<const char*, int> grids[] { { "Off", 0 }, { "Bar", -1 }, { "1/4", 4 }, { "1/8", 8 },
                                                        { "1/16", 16 }, { "1/32", 32 } };
     for (int i = 0; i < 6; ++i)
-        add (grid, grids[i].first, {}, [this, i] { if (onSnap) onSnap (i + 1); }, true, snapDiv == grids[i].second);
+        add (grid, grids[i].first, 0, [this, i] { if (onSnap) onSnap (i + 1); }, true, snapDiv == grids[i].second);
 
     juce::PopupMenu m;
     const auto all = selection (false);
     if (! onClip || all.empty())
     {
-        add (m, "Import Audio Here...", {}, [this, cursor] { importAt (cursor); });
-        add (m, "Paste at Playhead", "Ctrl+V", [this] { pasteAtPlayhead(); }, ! clipboard.empty());
-        m.addSubMenu ("Snap Grid", grid);
+        if (actions != nullptr)
+        {
+            addChannelItems (m, *actions, rowFor (focus) != nullptr ? focus : nullptr);
+            m.addSeparator();
+        }
+        if (auto* fr = rowFor (focus); fr != nullptr && fr->ch->kind == ChannelKind::instrument)
+            add (m, tr ("Boş MIDI region ekle"), 0, [this, fr, cursor] { newMidiRegion (*fr, cursor); });
+        add (m, tr ("Buraya ses içe aktar…"), 0, [this, cursor] { importAt (cursor); }, rowFor (focus) != nullptr);
+        add (m, tr ("Playhead'e yapıştır"), cmdPaste, [this] { pasteAtPlayhead(); }, ! clipboard.empty());
+        add (m, tr ("Marker ekle"), cmdMarker, [this, cursor] { addMarker (cursor); });
+        m.addSubMenu ("Snap", grid);
         m.showMenuAsync (juce::PopupMenu::Options());
         return;
     }
@@ -626,53 +691,241 @@ inline void Timeline::showMenu (bool onClip, double cursor)
     const Clip first = all.front();
     const bool can = ! selection (true).empty();
 
-    static const std::pair<const char*, juce::uint32> palette[] {
-        { "Track Colour", 0 }, { "Red", 0xffe5534b }, { "Orange", 0xffe8833a }, { "Yellow", 0xffe6d34a },
-        { "Green", 0xff57c05a }, { "Teal", 0xff2ec4a6 }, { "Blue", 0xff4a90e2 }, { "Purple", 0xff9b6ddf },
-        { "Pink", 0xffe56ba8 } };
-    juce::PopupMenu colours;
-    for (auto& [name, argb] : palette)
-        add (colours, name, {}, [this, v = argb] { edit ([v] (Clip& c) { c.colour = juce::Colour (v); }); },
-             true, first.colour.getARGB() == argb);
+    if (first.midi != nullptr) // a MIDI region: the editing that makes sense for notes
+    {
+        juce::PopupMenu tracks, quant;
+        for (auto* r : rows)
+            if (r->ch->kind == ChannelKind::instrument) add (tracks, r->ch->name, 0, [this, ch = r->ch] { moveToTrack (ch); }, can);
+        for (auto [name, g] : { std::pair<const char*, double> { "1/4", 1.0 }, { "1/8", 0.5 }, { "1/16", 0.25 }, { "1/32", 0.125 } })
+            add (quant, name, 0, [this, g = g] { quantizeMidi (g); }, can);
+        m.addSectionHeader ("MIDI");
+        add (m, tr ("Düzenleyiciyi aç (Piyano Roll / Step)"), 0, [this, id = first.id] { openMidiEditor (id); });
+        m.addSubMenu (tr ("Notaları quantize et"), quant, can);
+        m.addSectionHeader ("Edit");
+        add (m, tr ("Böl (playhead)"), cmdSplit, [this] { splitSelected (engine.position); }, can);
+        add (m, tr ("Kopyala"), cmdCopy, [this] { copySelected(); });
+        add (m, tr ("Playhead'e yapıştır"), cmdPaste, [this] { pasteAtPlayhead(); }, ! clipboard.empty());
+        add (m, tr ("Çoğalt (Duplicate)"), cmdDuplicate, [this] { duplicateSelected(); });
+        add (m, tr ("Tekrarla (Repeat)…"), cmdRepeat, [this] { repeatDialog(); }, can);
+        add (m, tr ("Sil"), cmdDelete, [this] { deleteSelected(); }, can);
+        m.addSubMenu (tr ("İze taşı"), tracks, can);
+        add (m, tr ("Yeniden adlandır…"), 0, [this] { renameDialog(); }, can);
+        add (m, tr ("Region rengi…"), 0, [this, col = first.colour] { pickRegionColour (col); }, can);
+        add (m, "Mute", cmdMuteRegion, [this, on = ! first.mute] { edit ([on] (Clip& c) { c.mute = on; }); }, can, first.mute);
+        add (m, "Lock", 0, [this, on = ! first.lock] { setLock (on); }, true, first.lock);
+        add (m, "Loop", cmdLoopRegion, [this, on = ! first.looped()] { setLoop (on); }, can, first.looped());
+        m.showMenuAsync (juce::PopupMenu::Options());
+        return;
+    }
+
 
     juce::PopupMenu quantise;
     for (int d : { 4, 8, 16, 32 })
-        add (quantise, "1/" + juce::String (d), {}, [this, d] { quantiseSelected (d); });
+        add (quantise, "1/" + juce::String (d), 0, [this, d] { quantiseSelected (d); });
+
+    juce::PopupMenu tracks;
+    for (auto* r : rows)
+        add (tracks, r->ch->name, 0, [this, ch = r->ch] { moveToTrack (ch); }, can);
+
+    juce::PopupMenu fades;
+    add (fades, tr ("Fade In / Fade Out…"), 0, [this] { fadeDialog(); }, can);
+    add (fades, tr ("Fade'leri kaldır"), 0, [this] { edit ([] (Clip& c) { c.fadeIn = c.fadeOut = 0.0; c.speedIn = c.speedOut = false; }); }, can);
+    add (fades, tr ("Crossfade (komşu region'lar)"), 0, [this] { crossfadeSelected(); }, can);
+    add (fades, tr ("Speed Down / Tape Stop (fade out)"), 0, [this, on = ! first.speedOut] { edit ([on] (Clip& c)
+    {
+        c.speedOut = on;
+        if (on && c.fadeOut <= 0.0) c.fadeOut = juce::jmin (0.5, c.total() * 0.5);
+    }); }, can, first.speedOut);
+    add (fades, tr ("Speed Up (fade in)"), 0, [this, on = ! first.speedIn] { edit ([on] (Clip& c)
+    {
+        c.speedIn = on;
+        if (on && c.fadeIn <= 0.0) c.fadeIn = juce::jmin (0.5, c.total() * 0.5);
+    }); }, can, first.speedIn);
 
     m.addSectionHeader ("Edit");
-    add (m, "Split at Playhead", "S", [this] { splitSelected (engine.position); }, can);
-    add (m, "Split at Cursor", {}, [this, cursor] { splitSelected (cursor); }, can);
-    add (m, "Join", "J", [this] { joinSelected(); }, can);
-    add (m, "Copy", "Ctrl+C", [this] { copySelected(); });
-    add (m, "Paste at Playhead", "Ctrl+V", [this] { pasteAtPlayhead(); }, ! clipboard.empty());
-    add (m, "Duplicate", "Ctrl+D", [this] { duplicateSelected(); });
-    add (m, "Delete", "Del", [this] { deleteSelected(); }, can);
-    add (m, "Rename...", {}, [this] { renameDialog(); }, can);
-    m.addSubMenu ("Region Colour", colours, can);
-    add (m, "Mute", "M", [this, on = ! first.mute] { edit ([on] (Clip& c) { c.mute = on; }); }, can, first.mute);
-    add (m, "Lock", {}, [this, on = ! first.lock] { setLock (on); }, true, first.lock);
-    add (m, "Loop", "L", [this, on = ! first.looped()] { setLoop (on); }, can, first.looped());
+    add (m, tr ("Böl (playhead)"), cmdSplit, [this] { splitSelected (engine.position); }, can);
+    add (m, tr ("Böl (imleç)"), 0, [this, cursor] { splitSelected (cursor); }, can);
+    add (m, tr ("Birleştir (Join)"), cmdJoin, [this] { joinSelected(); }, can);
+    add (m, tr ("Başı playhead'e kırp"), 0, [this] { trimToPlayhead (true); }, can);
+    add (m, tr ("Sonu playhead'e kırp"), 0, [this] { trimToPlayhead (false); }, can);
+    add (m, tr ("Kopyala"), cmdCopy, [this] { copySelected(); });
+    add (m, tr ("Playhead'e yapıştır"), cmdPaste, [this] { pasteAtPlayhead(); }, ! clipboard.empty());
+    add (m, tr ("Çoğalt (Duplicate)"), cmdDuplicate, [this] { duplicateSelected(); });
+    add (m, tr ("Tekrarla (Repeat)…"), cmdRepeat, [this] { repeatDialog(); }, can);
+    add (m, tr ("Sil"), cmdDelete, [this] { deleteSelected(); }, can);
+    add (m, tr ("Sonrakileri seç"), 0, [this] { selectFollowing(); });
+    m.addSubMenu (tr ("İze taşı"), tracks, can);
+    add (m, tr ("Yeniden adlandır…"), 0, [this] { renameDialog(); }, can);
+    add (m, tr ("Region rengi…"), 0, [this, col = first.colour] { pickRegionColour (col); }, can);
+    add (m, tr ("Region rengini iz rengine döndür"), 0, [this] { edit ([] (Clip& c) { c.colour = juce::Colour(); }); },
+         can && ! first.colour.isTransparent());
+    add (m, "Mute", cmdMuteRegion, [this, on = ! first.mute] { edit ([on] (Clip& c) { c.mute = on; }); }, can, first.mute);
+    add (m, "Lock", 0, [this, on = ! first.lock] { setLock (on); }, true, first.lock);
+    add (m, "Loop", cmdLoopRegion, [this, on = ! first.looped()] { setLoop (on); }, can, first.looped());
+    add (m, tr ("Marker ekle (region başı)"), 0, [this, at = first.start, name = first.title()] { addMarker (at, name); });
 
     m.addSectionHeader ("Audio");
-    add (m, "Reverse", {}, [this] { reverseSelected(); }, can, first.reverse);
-    add (m, "Reverse Reverb...", {}, [this, first] { openReverse (first); }, all.size() == 1);
-    add (m, "Event FX...", {}, [this, id = first.id] { openEventFx (id); }, all.size() == 1);
-    add (m, "Normalize", {}, [this] { normaliseSelected(); }, can);
-    add (m, "Region Gain...", {}, [this] { gainDialog(); }, can);
-    add (m, "Fade In / Fade Out...", {}, [this] { fadeDialog(); }, can);
-    add (m, "Crossfade", {}, [this] { crossfadeSelected(); }, can);
-    add (m, "Transpose / Pitch...", {}, [this] { transposeDialog(); }, can);
-    add (m, "Time Stretch...", {}, [this] { stretchDialog(); }, can);
-    add (m, "Bounce in Place", {}, [this] { renderSelected (true); }, can);
-    add (m, "Convert to New Sample File", {}, [this] { renderSelected (false); }, can);
+    add (m, "Reverse", 0, [this] { reverseSelected(); }, can, first.reverse);
+    add (m, tr ("Reverse Reverb…"), 0, [this, first] { openReverse (first); }, all.size() == 1);
+    add (m, tr ("Event FX…"), 0, [this, id = first.id] { openEventFx (id); }, all.size() == 1);
+    add (m, "Normalize", 0, [this] { normaliseSelected(); }, can);
+    add (m, tr ("Region Gain…"), 0, [this] { gainDialog(); }, can);
+    add (m, tr ("Gain'i sıfırla (0 dB)"), 0, [this] { edit ([] (Clip& c) { c.gainDb = 0.0f; }); }, can);
+    m.addSubMenu ("Fade", fades, can);
+    add (m, tr ("Transpose / Pitch…"), 0, [this] { transposeDialog(); }, can);
+    add (m, tr ("Time Stretch…"), 0, [this] { stretchDialog(); }, can);
+    add (m, tr ("Boşlukları Sil / Strip Silence…"), 0, [this] { silenceDialog(); }, can);
+    add (m, tr ("Sessizliği algıla (önizle)…"), 0, [this] { silenceDialog(); }, can);
+    add (m, "Bounce in Place", 0, [this] { renderSelected (true); }, can);
+    add (m, tr ("Yeni ses dosyasına dönüştür"), 0, [this] { renderSelected (false); }, can);
 
     m.addSectionHeader ("Timing");
-    add (m, "Snap Region to Grid", {}, [this] { snapSelected(); }, can);
-    m.addSubMenu ("Quantize (Transients)", quantise, can);
-    add (m, "Fit to Project Tempo (BPM)...", {}, [this] { tempoDialog(); }, can);
-    add (m, "Fit Length to Bars", {}, [this] { fitToBar(); }, can);
-    m.addSubMenu ("Snap Grid", grid);
+    add (m, tr ("Region'ı grid'e oturt"), 0, [this] { snapSelected(); }, can);
+    m.addSubMenu ("Quantize (Transient)", quantise, can);
+    add (m, tr ("Proje temposuna uydur (BPM)…"), 0, [this] { tempoDialog(); }, can);
+    add (m, tr ("Uzunluğu bar'a uydur"), 0, [this] { fitToBar(); }, can);
+    m.addSubMenu ("Snap", grid);
     m.showMenuAsync (juce::PopupMenu::Options());
+}
+
+// right-click on a fade: its curve, and the speed effects (tape stop on the fade out, speed up on the fade in)
+inline void Timeline::fadeMenu (int side)
+{
+    const auto now = selection (true);
+    if (now.empty()) return;
+    const auto& first = now.front();
+    const int curve = side == 1 ? first.curveIn : first.curveOut;
+
+    juce::PopupMenu m;
+    m.addSectionHeader (side == 1 ? "Fade In" : "Fade Out");
+    static const std::pair<int, const char*> shapes[] { { 0, "Linear" }, { 3, "Exponential" }, { 2, "S-Curve" },
+                                                        { 4, "Logaritmik" }, { 1, "Equal Power" } };
+    for (auto& [id, name] : shapes)
+        m.addItem (tr (name), true, curve == id, [this, side, id = id]
+        {
+            edit ([side, id] (Clip& c) { (side == 1 ? c.curveIn : c.curveOut) = id; });
+        });
+    m.addSeparator();
+    if (side == 2)
+        m.addItem (tr ("Speed Down / Tape Stop"), true, first.speedOut, [this, on = ! first.speedOut]
+                   { edit ([on] (Clip& c) { c.speedOut = on; }); });
+    else
+        m.addItem (tr ("Speed Up"), true, first.speedIn, [this, on = ! first.speedIn]
+                   { edit ([on] (Clip& c) { c.speedIn = on; }); });
+    m.addItem (tr ("Fade'i kaldır"), [this, side]
+    {
+        edit ([side] (Clip& c)
+        {
+            if (side == 1) { c.fadeIn = 0.0; c.speedIn = false; }
+            else { c.fadeOut = 0.0; c.speedOut = false; }
+        });
+    });
+    m.showMenuAsync (juce::PopupMenu::Options());
+}
+
+inline int Timeline::fadeZoneAt (const Row& r, const Clip& c, juce::Point<int> p) const
+{
+    const auto rc = clipRect (r, c);
+    if (! rc.contains (p)) return 0;
+    if (c.fadeIn > 0.0 && p.x < rc.getX() + (int) std::lround (c.fadeIn * pps)) return 1;
+    if (c.fadeOut > 0.0 && p.x > rc.getRight() - (int) std::lround (c.fadeOut * pps)) return 2;
+    return 0;
+}
+
+// n copies of the selection, one after the other
+inline void Timeline::repeatDialog()
+{
+    if (selection (true).empty()) return;
+    ask (tr ("Region tekrarla"), [] (juce::AlertWindow& w) { w.addTextEditor ("n", "1", tr ("Kopya sayısı")); },
+         [this] (juce::AlertWindow& w)
+         {
+             const int n = juce::jlimit (1, 128, w.getTextEditorContents ("n").getIntValue());
+             for (int i = 0; i < n; ++i) duplicateSelected();
+         });
+}
+
+// the palette next to where the menu was opened
+inline void Timeline::pickRegionColour (juce::Colour now)
+{
+    juce::Component::SafePointer<Timeline> safe (this);
+    const auto at = juce::Rectangle<int> (menuScreenPos.x - 2, menuScreenPos.y - 2, 4, 4);
+    juce::CallOutBox::launchAsynchronously (std::make_unique<ColourPalette> (now, [safe] (juce::Colour col)
+    {
+        if (safe != nullptr) safe->edit ([col] (Clip& c) { c.colour = col; });
+    }), at, nullptr);
+}
+
+inline void Timeline::addMarker (double t, const juce::String& name)
+{
+    auto before = engine.markers;
+    auto after = before;
+    after.push_back ({ t, name.isNotEmpty() ? name : "Marker " + juce::String ((int) before.size() + 1) });
+    std::sort (after.begin(), after.end(), [] (const Marker& a, const Marker& b) { return a.t < b.t; });
+    engine.markers = after;
+    doc.push ([e = &engine, before] { e->markers = before; }, [e = &engine, after] { e->markers = after; });
+    repaint();
+}
+
+// the selected regions go to another track, at the same time
+inline void Timeline::moveToTrack (Channel* target)
+{
+    std::vector<Clip> moving;
+    for (auto& c : selection (true)) moving.push_back (c);
+    if (moving.empty()) return;
+    const int to = rows.indexOf (rowFor (target));
+    change ([&] (size_t row, std::vector<Clip>& list)
+    {
+        const auto before = list.size();
+        list.erase (std::remove_if (list.begin(), list.end(), [this] (const Clip& c) { return chosen (c); }), list.end());
+        bool any = list.size() != before;
+        if ((int) row == to)
+        {
+            list.insert (list.end(), moving.begin(), moving.end());
+            any = true;
+        }
+        return any;
+    });
+    focus = target;
+}
+
+// cuts the part before (start) or after the playhead away
+inline void Timeline::trimToPlayhead (bool start)
+{
+    const double t = engine.position;
+    edit ([t, start] (Clip& c)
+    {
+        if (t <= c.start || t >= c.end() || c.looped()) return;
+        if (start)
+        {
+            const double d = t - c.start;
+            c.start = t;
+            c.offset += d;
+            c.length -= d;
+            c.fadeIn = juce::jmin (c.fadeIn, c.length);
+        }
+        else
+        {
+            c.length = t - c.start;
+            c.fadeOut = juce::jmin (c.fadeOut, c.length);
+        }
+    });
+}
+
+inline void Timeline::selectFollowing() // everything on the same tracks from the first selected region on
+{
+    const auto now = selection (false);
+    if (now.empty()) return;
+    double from = 1.0e12;
+    for (auto& c : now) from = juce::jmin (from, c.start);
+    for (auto* r : rows)
+    {
+        bool has = false;
+        for (auto& c : r->clips) has = has || picked.count (c.id) > 0;
+        if (! has) continue;
+        for (auto& c : r->clips)
+            if (c.start >= from) picked.insert (c.id);
+    }
+    repaint();
 }
 
 inline void Timeline::openEventFx (int id)
@@ -687,67 +940,116 @@ inline void Timeline::openEventFx (int id)
     if (run != nullptr) showEventFx (engine, *library, doc, *run, title);
 }
 
-inline bool Timeline::handleKey (const juce::KeyPress& k)
-{
-    static constexpr int cmd = juce::ModifierKeys::commandModifier;
-    const auto now = selection (true);
+inline bool Timeline::handleKey (const juce::KeyPress&) { return false; } // keys go through Shortcuts -> command()
 
-    if (k == juce::KeyPress (juce::KeyPress::deleteKey) || k == juce::KeyPress (juce::KeyPress::backspaceKey))
-        deleteSelected();
-    else if (k == juce::KeyPress ('s'))
-        splitSelected (engine.position);
-    else if (k == juce::KeyPress ('j'))
-        joinSelected();
-    else if (k == juce::KeyPress ('m'))
-        edit ([on = ! now.empty() && ! now[0].mute] (Clip& c) { c.mute = on; });
-    else if (k == juce::KeyPress ('l'))
-        setLoop (! now.empty() && ! now[0].looped());
-    else if (k == juce::KeyPress ('a', cmd, 0))
+// the region commands of the Shortcuts table; false if the id is not one of them
+inline bool Timeline::command (int id)
+{
+    const auto now = selection (true);
+    switch (id)
     {
-        for (auto* r : rows)
-            for (auto& c : r->clips) picked.insert (c.id);
-        repaint();
+        case cmdDelete:      deleteSelected(); break;
+        case cmdSplit:       splitSelected (engine.position); break;
+        case cmdJoin:        joinSelected(); break;
+        case cmdMuteRegion:  edit ([on = ! now.empty() && ! now[0].mute] (Clip& c) { c.mute = on; }); break;
+        case cmdLoopRegion:  setLoop (! now.empty() && ! now[0].looped()); break;
+        case cmdCopy:        copySelected(); break;
+        case cmdPaste:       pasteAtPlayhead(); break;
+        case cmdDuplicate:   duplicateSelected(); break;
+        case cmdRepeat:      repeatDialog(); break;
+        case cmdMarker:      addMarker (engine.position); break;
+        case cmdSelectAll:
+            for (auto* r : rows)
+                for (auto& c : r->clips) picked.insert (c.id);
+            repaint();
+            break;
+        default: return false;
     }
-    else if (k == juce::KeyPress ('c', cmd, 0))
-        copySelected();
-    else if (k == juce::KeyPress ('v', cmd, 0))
-        pasteAtPlayhead();
-    else if (k == juce::KeyPress ('d', cmd, 0))
-        duplicateSelected();
-    else if (k == juce::KeyPress (juce::KeyPress::homeKey))
-        engine.locate (0.0);
-    else
-        return false;
     return true;
 }
 
 // --- mouse ---
 
+// the handles of a region (Studio One style): gain in the top middle, fade squares in the top corners (they sit where
+// the fade ends), trim zones on the left and right edges. `which` gets the drag kind
+inline bool Timeline::handleAt (const Row& r, const Clip& c, juce::Point<int> p, int& which) const
+{
+    const auto rc = clipRect (r, c);
+    if (c.lock || ! rc.expanded (2).contains (p) || rc.getWidth() < 18) return false;
+
+    const int fin = rc.getX() + (int) std::lround (c.fadeIn * pps), fout = rc.getRight() - (int) std::lround (c.fadeOut * pps);
+    const int top = rc.getY() + 1;
+    auto near = [&p, top] (int x) { return std::abs (p.x - x) <= 6 && p.y >= top - 2 && p.y <= top + 10; };
+    if (near (juce::jlimit (rc.getX() + 4, rc.getRight() - 4, fin + 4)))  { which = Drag::fadeIn; return true; }
+    if (near (juce::jlimit (rc.getX() + 4, rc.getRight() - 4, fout - 4))) { which = Drag::fadeOut; return true; }
+    if (near (rc.getCentreX()) && rc.getWidth() >= 40)                    { which = Drag::gain; return true; }
+    if (p.y > rc.getY() + rc.getHeight() / 2)
+    {
+        if (p.x <= rc.getX() + 5)     { which = Drag::trimStart; return true; }
+        if (p.x >= rc.getRight() - 5) { which = Drag::trimEnd; return true; }
+    }
+    return false;
+}
+
+inline void Timeline::mouseMove (const juce::MouseEvent& e)
+{
+    showTool();
+    auto cursor = activeTool() == scissors ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::NormalCursor;
+    hover = 0;
+    if (activeTool() == pointer && e.x >= headW && e.y >= rulerH)
+        if (auto* r = rowAtY (e.y); r != nullptr && e.y < laneTop (*r))
+            if (const Clip* c = clipAt (*r, e.x))
+            {
+                int which = 0;
+                hover = c->id;
+                if (handleAt (*r, *c, e.getPosition(), which))
+                    cursor = which == Drag::gain ? juce::MouseCursor::UpDownResizeCursor
+                           : which == Drag::trimStart || which == Drag::trimEnd ? juce::MouseCursor::LeftRightResizeCursor
+                                                                                 : juce::MouseCursor::PointingHandCursor;
+            }
+    if (e.y < rulerH && e.x >= headW) cursor = juce::MouseCursor::UpDownLeftRightResizeCursor;
+    setMouseCursor (cursor);
+    if (hover != hoverShown) { hoverShown = hover; repaint(); }
+}
+
 inline void Timeline::mouseDown (const juce::MouseEvent& e)
 {
     drag = {};
-    if (e.x < headW || e.x >= headW + areaW()) return;
+    drag.downX = e.x;
+    drag.downY = e.y;
+    drag.startPps = pps;
+    drag.startView = viewStart;
+    drag.startScroll = scrollY;
+    if (e.x < headW) return;
 
-    if (e.y < rulerH)
+    if (e.mods.isMiddleButtonDown()) // pan the view
+    {
+        drag.kind = Drag::pan;
+        return;
+    }
+
+    if (e.y < rulerH) // click = playhead; drag up/down = zoom, sideways = scroll (decided by the first movement)
     {
         drag.kind = Drag::ruler;
+        drag.anchorT = tOf (e.x);
         engine.locate (juce::jmax (0.0, tOf (e.x)));
         repaint();
         return;
     }
 
-    if (e.y >= rulerH + areaH()) return;
-
+    menuScreenPos = e.getScreenPosition();
     auto* r = rowAtY (e.y);
     if (r == nullptr)
     {
         picked.clear();
         repaint();
+        if (e.mods.isPopupMenu()) showMenu (false, juce::jmax (0.0, snapped (tOf (e.x), e.mods)));
         return;
     }
 
     focus = r->ch;
-    if (r->open && e.y >= rulerH + r->y - scrollY + trackH)
+    for (auto* x : rows) x->header->repaint();
+    if (r->open && e.y >= laneTop (*r))
     {
         laneDown (*r, e);
         return;
@@ -755,18 +1057,16 @@ inline void Timeline::mouseDown (const juce::MouseEvent& e)
 
     const Clip* c = clipAt (*r, e.x);
     drag.from = drag.to = r;
-    drag.downX = e.x;
-    drag.downY = e.y;
 
     if (e.mods.isPopupMenu())
     {
         if (c != nullptr && picked.count (c->id) == 0) picked = { c->id };
         repaint();
-        showMenu (c != nullptr, juce::jmax (0.0, snapped (tOf (e.x), e.mods)));
+        showMenu (c != nullptr, juce::jmax (0.0, snapped (tOf (e.x), e.mods)), c != nullptr ? fadeZoneAt (*r, *c, e.getPosition()) : 0);
         return;
     }
 
-    if (tool == scissors) // press, drag to the spot, release to cut
+    if (activeTool() == scissors) // press, drag to the spot, release to cut
     {
         if (c == nullptr || c->lock) return;
         picked = { c->id };
@@ -786,6 +1086,17 @@ inline void Timeline::mouseDown (const juce::MouseEvent& e)
         return;
     }
 
+    int which = 0;
+    if (handleAt (*r, *c, e.getPosition(), which)) // gain, fade or trim handle
+    {
+        drag.kind = (Drag::Kind) which;
+        drag.id = c->id;
+        drag.before = *c;
+        if (picked.count (c->id) == 0) picked = { c->id };
+        repaint();
+        return;
+    }
+
     if (e.mods.isShiftDown())
     {
         if (picked.erase (c->id) == 0) picked.insert (c->id);
@@ -800,7 +1111,61 @@ inline void Timeline::mouseDown (const juce::MouseEvent& e)
         drag.id = c->id;
         drag.grab = tOf (e.x) - c->start;
         drag.start = c->start;
-        drag.copy = e.mods.isCommandDown();
+        drag.copy = e.mods.isAltDown(); // Alt-drag copies (Ctrl is the temporary Cut tool)
+    }
+    repaint();
+}
+
+// a gain, fade or trim handle moves; the row's copy of the region changes live, the engine gets it on mouse up
+inline void Timeline::handleDrag (const juce::MouseEvent& e)
+{
+    Row* r = nullptr;
+    size_t i = 0;
+    if (! find (drag.id, r, i)) return;
+    auto& c = r->clips[i];
+    const auto& b = drag.before;
+    const double t = snapping (e.mods) && drag.kind != Drag::fadeIn && drag.kind != Drag::fadeOut ? snapped (tOf (e.x), e.mods)
+                                                                                                    : tOf (e.x);
+    drag.moved = true;
+
+    switch (drag.kind)
+    {
+        case Drag::gain:
+        {
+            const float per = e.mods.isShiftDown() ? 0.02f : 0.15f;
+            c.gainDb = juce::jlimit (-60.0f, 24.0f, std::round ((b.gainDb - (float) e.getDistanceFromDragStartY() * per) * 10.0f) / 10.0f);
+            break;
+        }
+        case Drag::fadeIn:
+            c.fadeIn = juce::jlimit (0.0, juce::jmax (0.0, b.total() - b.fadeOut), t - b.start);
+            if (c.fadeIn * pps < 2.0) c.fadeIn = 0.0;
+            break;
+        case Drag::fadeOut:
+            c.fadeOut = juce::jlimit (0.0, juce::jmax (0.0, b.total() - b.fadeIn), b.end() - t);
+            if (c.fadeOut * pps < 2.0) c.fadeOut = 0.0;
+            break;
+        case Drag::trimStart:
+        {
+            // the start moves; the audio stays where it is in time (offset follows). not before the file's start
+            double delta = t - b.start;
+            delta = juce::jmax (delta, -b.offset, -b.start);
+            delta = juce::jmin (delta, b.length - 0.01);
+            c.start = b.start + delta;
+            c.offset = b.offset + delta;
+            c.length = b.length - delta;
+            if (b.looped()) c.span = juce::jmax (c.length, b.span - delta);
+            c.fadeIn = juce::jmin (b.fadeIn, c.total());
+            break;
+        }
+        case Drag::trimEnd:
+        {
+            const double room = b.src->seconds() - b.offset; // audio left in the file
+            if (b.looped()) c.span = juce::jmax (b.length, t - b.start);
+            else c.length = juce::jlimit (0.01, juce::jmax (0.01, room), t - b.start);
+            c.fadeOut = juce::jmin (b.fadeOut, c.total());
+            break;
+        }
+        default: break;
     }
     repaint();
 }
@@ -810,7 +1175,30 @@ inline void Timeline::mouseDrag (const juce::MouseEvent& e)
     switch (drag.kind)
     {
         case Drag::ruler:
-            engine.locate (juce::jmax (0.0, tOf (e.x)));
+        {
+            const int dx = e.x - drag.downX, dy = e.y - drag.downY;
+            if (std::abs (dy) > 4 && std::abs (dy) > std::abs (dx)) { drag.kind = Drag::zoom; zoomDrag = true; }
+            else engine.locate (juce::jmax (0.0, tOf (e.x)));
+            repaint();
+            break;
+        }
+
+        case Drag::zoom: // down = closer; the time under the press stays under the mouse, sideways scrolls
+        {
+            pps = juce::jlimit (4.0, 1200.0, drag.startPps * std::exp ((double) (e.y - drag.downY) * 0.012));
+            viewStart = juce::jmax (0.0, drag.anchorT - (double) (e.x - headW) / pps);
+            updateScroll();
+            if (onZoom) onZoom (pps);
+            repaint();
+            break;
+        }
+
+        case Drag::pan:
+            viewStart = juce::jmax (0.0, drag.startView - (double) (e.x - drag.downX) / pps);
+            scrollY = drag.startScroll - (e.y - drag.downY);
+            updateScroll();
+            placeHeaders();
+            repaint();
             break;
 
         case Drag::clip:
@@ -830,12 +1218,16 @@ inline void Timeline::mouseDrag (const juce::MouseEvent& e)
             picked = drag.kept;
             for (auto* r : rows)
                 for (auto& c : r->clips)
-                    if (clipRect (rulerH + r->y - scrollY, c).intersects (drag.box)) picked.insert (c.id);
+                    if (clipRect (*r, c).intersects (drag.box)) picked.insert (c.id);
             repaint();
             break;
 
         case Drag::point:
             pointDrag (e);
+            break;
+
+        case Drag::gain: case Drag::fadeIn: case Drag::fadeOut: case Drag::trimStart: case Drag::trimEnd:
+            handleDrag (e);
             break;
 
         default:
@@ -849,6 +1241,23 @@ inline void Timeline::mouseUp (const juce::MouseEvent&)
     else if (drag.kind == Drag::point) commitPoints();
     else if (drag.kind == Drag::cutting)
         change ([this, id = drag.id, t = drag.start] (size_t, std::vector<Clip>& list) { return cutAt (list, id, t); });
+    else if ((drag.kind == Drag::gain || drag.kind == Drag::fadeIn || drag.kind == Drag::fadeOut || drag.kind == Drag::trimStart
+              || drag.kind == Drag::trimEnd) && drag.moved)
+    {
+        Row* r = nullptr;
+        size_t i = 0;
+        if (find (drag.id, r, i))
+        {
+            const Clip edited = r->clips[i];
+            change ([&edited] (size_t, std::vector<Clip>& list)
+            {
+                for (auto& c : list)
+                    if (c.id == edited.id) { c = edited; return true; }
+                return false;
+            });
+        }
+    }
+    zoomDrag = false;
     drag = {};
     repaint();
 }
@@ -940,8 +1349,10 @@ inline void Timeline::paintTracks (juce::Graphics& g)
     {
         const int top = rulerH + r->y - scrollY;
         if (top >= cb.getBottom() || top + r->h <= cb.getY()) continue;
-        g.setColour (theme::panel.withAlpha (0.45f));
-        g.fillRect (headW, top, areaW(), trackH - 1);
+        g.setColour (r->ch == focus ? theme::panel.withAlpha (0.6f) : theme::panel.withAlpha (0.42f));
+        g.fillRect (headW, top, areaW(), r->ch->height - 1);
+        g.setColour (juce::Colour (0xff0b0d10).withAlpha (0.6f));
+        g.fillRect (headW, top + r->ch->height - 1, areaW(), 1);
     }
 
     drawGrid (g, cb, false);
@@ -954,7 +1365,7 @@ inline void Timeline::paintTracks (juce::Graphics& g)
 
         for (auto& c : r->clips)
         {
-            const auto rc = clipRect (top, c);
+            const auto rc = clipRect (*r, c);
             if (rc.intersects (cb))
                 paintClip (g, *r->ch, c, rc, cb, picked.count (c.id) > 0, moving && ! drag.copy && chosen (c) ? 0.35f : 1.0f);
         }
@@ -974,7 +1385,7 @@ inline void Timeline::paintTracks (juce::Graphics& g)
                 {
                     auto* to = rows[juce::jlimit (0, rows.size() - 1, i + shift)];
                     c.start += delta;
-                    paintClip (g, *to->ch, c, clipRect (rulerH + to->y - scrollY, c), cb, true, 0.8f);
+                    paintClip (g, *to->ch, c, clipRect (*to, c), cb, true, 0.8f);
                 }
     }
 
@@ -987,11 +1398,11 @@ inline void Timeline::paintTracks (juce::Graphics& g)
     }
 
     if (drag.kind == Drag::cutting && find (drag.id, primary, index))
-        paintCut (g, primary->clips[index], rulerH + primary->y - scrollY);
+        paintCut (g, primary->clips[index], rowTop (*primary), primary->ch->height);
 }
 
 // the cut line, plus a magnifier with 50 ms of audio on each side
-inline void Timeline::paintCut (juce::Graphics& g, const Clip& c, int top) const
+inline void Timeline::paintCut (juce::Graphics& g, const Clip& c, int top, int trackH) const
 {
     const int x = xOf (drag.start);
     g.setColour (juce::Colours::white);
@@ -1025,7 +1436,7 @@ inline void Timeline::paintCut (juce::Graphics& g, const Clip& c, int top) const
     }
     g.setColour (theme::accent);
     g.fillRect (box.getX() + 100, box.getY() + 16, 1, 48);
-    g.setFont (juce::Font (juce::FontOptions (10.0f)));
+    g.setFont (Fonts::regular (10.0f));
     g.drawText (juce::String (drag.start, 3) + " s", box.withHeight (16), juce::Justification::centred);
 }
 
@@ -1033,28 +1444,47 @@ inline void Timeline::paintClip (juce::Graphics& g, const Channel& ch, const Cli
                                  juce::Rectangle<int> cb, bool sel, float alpha) const
 {
     const auto base = c.mute ? juce::Colour (0xff6a7280) : c.colour.isTransparent() ? ch.colour : c.colour;
-    g.setColour (base.withAlpha ((sel ? 0.55f : 0.35f) * alpha));
-    g.fillRoundedRectangle (rc.toFloat(), 4.0f);
-    drawWave (g, c, rc, cb, c.mute ? alpha * 0.45f : alpha);
+    const auto body = rc.toFloat();
+    const float corner = 4.0f;
 
-    // fades
-    const auto body = rc.withTrimmedTop (14).toFloat();
-    g.setColour (theme::accent.withAlpha (alpha));
+    // body: the colour at low strength, a stronger name strip on top
+    g.setColour (base.withAlpha ((sel ? 0.5f : 0.32f) * alpha));
+    g.fillRoundedRectangle (body, corner);
+    const float stripH = juce::jmin (15.0f, body.getHeight() * 0.3f);
+    {
+        juce::Graphics::ScopedSaveState ss (g);
+        g.reduceClipRegion (rc.withHeight ((int) stripH));
+        g.setColour (base.withAlpha ((sel ? 0.95f : 0.75f) * alpha));
+        g.fillRoundedRectangle (body, corner);
+    }
+    if (c.midi != nullptr) drawNotes (g, c, rc, alpha);
+    else drawWave (g, c, rc, cb, c.mute ? alpha * 0.45f : alpha);
+
+    // fades: the faded part is shaded grey above the curve, the curve itself is a thin line
+    const auto wave = rc.withTrimmedTop ((int) stripH).toFloat();
     for (int side = 0; side < 2; ++side)
     {
         const double time = side == 0 ? c.fadeIn : c.fadeOut;
         if (time <= 0.0) continue;
         const int curve = side == 0 ? c.curveIn : c.curveOut;
-        juce::Path p;
-        for (int i = 0; i <= 16; ++i)
+        const float len = juce::jmin ((float) (time * pps), body.getWidth());
+        juce::Path line, shade;
+        for (int i = 0; i <= 24; ++i)
         {
-            const float along = (float) (time * pps) * (float) i / 16.0f;
-            const float x = side == 0 ? body.getX() + along : body.getRight() - along;
-            const float y = body.getBottom() - fadeShape (curve, i / 16.0) * body.getHeight();
-            if (i == 0) p.startNewSubPath (x, y);
-            else p.lineTo (x, y);
+            const float along = len * (float) i / 24.0f;
+            const float x = side == 0 ? wave.getX() + along : wave.getRight() - along;
+            const float y = wave.getBottom() - fadeShape (curve, i / 24.0) * wave.getHeight();
+            if (i == 0) { line.startNewSubPath (x, y); shade.startNewSubPath (x, wave.getY()); shade.lineTo (x, y); }
+            else { line.lineTo (x, y); shade.lineTo (x, y); }
         }
-        g.strokePath (p, juce::PathStrokeType (1.4f));
+        const float endX = side == 0 ? wave.getX() + len : wave.getRight() - len;
+        shade.lineTo (endX, wave.getY());
+        shade.closeSubPath();
+        g.setColour (juce::Colour (0xff0b0d10).withAlpha (0.45f * alpha));
+        g.fillPath (shade);
+        const bool speed = side == 0 ? c.speedIn : c.speedOut;
+        g.setColour ((speed ? theme::accent : juce::Colours::white.withAlpha (0.8f)).withMultipliedAlpha (alpha));
+        g.strokePath (line, juce::PathStrokeType (speed ? 1.6f : 1.2f));
     }
 
     if (c.looped()) // a line where each repeat starts
@@ -1064,8 +1494,8 @@ inline void Timeline::paintClip (juce::Graphics& g, const Channel& ch, const Cli
             g.fillRect (rc.getX() + (int) std::lround (at * pps), rc.getY(), 2, rc.getHeight());
     }
 
-    g.setColour (sel ? juce::Colours::white.withAlpha (alpha) : base.withAlpha (0.9f * alpha));
-    g.drawRoundedRectangle (rc.toFloat().reduced (0.5f), 4.0f, sel ? 2.0f : 1.0f);
+    g.setColour (sel ? juce::Colours::white.withAlpha (alpha) : base.darker (0.4f).withAlpha (0.95f * alpha));
+    g.drawRoundedRectangle (body.reduced (0.5f), corner, sel ? 1.6f : 1.0f);
 
     juce::String text = c.title();
     if (c.lock) text = "[Lock] " + text;
@@ -1075,9 +1505,9 @@ inline void Timeline::paintClip (juce::Graphics& g, const Channel& ch, const Cli
     if (std::abs (c.gainDb) >= 0.05f) text << "  " << juce::String (c.gainDb, 1) << " dB";
     if (std::abs (c.semis) >= 0.01f) text << "  " << juce::String (c.semis, 2) << " st";
     if (std::abs (c.stretch - 1.0) >= 0.0005) text << "  " << juce::String (c.stretch * 100.0, 1) << "%";
-    g.setColour (theme::text.withAlpha (alpha));
-    g.setFont (juce::Font (juce::FontOptions (11.0f)));
-    g.drawText (text, rc.reduced (5, 2).removeFromTop (14), juce::Justification::topLeft, true);
+    g.setColour ((base.getPerceivedBrightness() > 0.6f ? juce::Colour (0xff15181c) : juce::Colours::white).withAlpha (alpha));
+    g.setFont (Fonts::regular (11.0f));
+    g.drawText (text, rc.reduced (5, 0).withHeight ((int) stripH), juce::Justification::centredLeft, true);
 
     if (hasFx (c) && rc.getWidth() >= 26)
     {
@@ -1085,11 +1515,80 @@ inline void Timeline::paintClip (juce::Graphics& g, const Channel& ch, const Cli
         g.setColour ((hasFx (c, true) ? theme::accent : theme::dim).withAlpha (alpha));
         g.fillRoundedRectangle (badge.toFloat(), 3.0f);
         g.setColour (juce::Colour (0xff111111).withAlpha (alpha));
+        g.setFont (Fonts::semibold (9.0f));
         g.drawText ("FX", badge, juce::Justification::centred);
+    }
+
+    // handles (under the mouse or selected): gain in the middle, fades in the corners
+    if ((c.id == hover || sel) && ! c.lock && rc.getWidth() >= 18 && alpha > 0.5f)
+    {
+        auto square = [&g] (float x, float y, bool lit)
+        {
+            const juce::Rectangle<float> r (x - 3.5f, y, 7.0f, 7.0f);
+            g.setColour (juce::Colour (0xff0b0d10));
+            g.fillRect (r.expanded (1.0f));
+            g.setColour (lit ? theme::accent : juce::Colours::white);
+            g.fillRect (r);
+        };
+        const float top = body.getY() + 1.5f;
+        const float fin = body.getX() + (float) (c.fadeIn * pps), fout = body.getRight() - (float) (c.fadeOut * pps);
+        square (juce::jlimit (body.getX() + 4.0f, body.getRight() - 4.0f, fin + 4.0f), top, drag.kind == Drag::fadeIn && drag.id == c.id);
+        square (juce::jlimit (body.getX() + 4.0f, body.getRight() - 4.0f, fout - 4.0f), top, drag.kind == Drag::fadeOut && drag.id == c.id);
+        if (rc.getWidth() >= 40) square (body.getCentreX(), top, drag.kind == Drag::gain && drag.id == c.id);
+    }
+
+    // while the gain handle moves: the value in a bubble
+    if (drag.kind == Drag::gain && drag.id == c.id)
+    {
+        const auto text2 = (c.gainDb > 0.0f ? "+" : "") + juce::String (c.gainDb, 1) + " dB";
+        const juce::Rectangle<float> bubble (body.getCentreX() - 34.0f, body.getY() + 12.0f, 68.0f, 20.0f);
+        g.setColour (juce::Colour (0xee101317));
+        g.fillRoundedRectangle (bubble, 4.0f);
+        g.setColour (theme::accent);
+        g.drawRoundedRectangle (bubble, 4.0f, 1.0f);
+        g.setColour (theme::text);
+        Fonts::drawTabular (g, text2, bubble, juce::Justification::centred, Fonts::medium (12.0f));
+    }
+    if ((drag.kind == Drag::fadeIn || drag.kind == Drag::fadeOut) && drag.id == c.id)
+    {
+        const double v = drag.kind == Drag::fadeIn ? c.fadeIn : c.fadeOut;
+        const juce::Rectangle<float> bubble (drag.kind == Drag::fadeIn ? body.getX() + 6.0f : body.getRight() - 80.0f,
+                                             body.getY() + 12.0f, 74.0f, 20.0f);
+        g.setColour (juce::Colour (0xee101317));
+        g.fillRoundedRectangle (bubble, 4.0f);
+        g.setColour (theme::text);
+        Fonts::drawTabular (g, juce::String (juce::roundToInt (v * 1000.0)) + " ms", bubble, juce::Justification::centred,
+                            Fonts::medium (12.0f));
     }
 }
 
-// shortcut: about 24 samples per pixel column are looked at, so the peaks are approximate
+// a MIDI region: its notes as short bars, pitch range fitted to the region's height
+inline void Timeline::drawNotes (juce::Graphics& g, const Clip& c, juce::Rectangle<int> rc, float alpha) const
+{
+    const auto& notes = c.midi->notes;
+    if (notes.empty()) return;
+    int lo = 127, hi = 0;
+    for (auto& n : notes) { lo = juce::jmin (lo, n.pitch); hi = juce::jmax (hi, n.pitch); }
+    lo -= 2; hi += 2;
+    const auto area = rc.withTrimmedTop ((int) juce::jmin (15.0f, (float) rc.getHeight() * 0.3f)).reduced (0, 2).toFloat();
+    const float rowH = juce::jmax (1.5f, area.getHeight() / (float) juce::jmax (1, hi - lo));
+    const double spb = 60.0 / engine.bpm.load();
+    g.setColour (juce::Colours::white.withAlpha (0.8f * alpha));
+    const int reps = c.looped() ? (int) std::ceil (c.span / c.length - 1.0e-9) : 1;
+    for (int r = 0; r < reps; ++r)
+        for (auto& n : notes)
+        {
+            const double t = n.beat * spb - c.offset, e = t + n.len * spb;
+            if (e <= 0.0 || t >= c.length) continue;
+            const double t0 = r * c.length + juce::jmax (0.0, t), t1 = r * c.length + juce::jmin (c.length, e);
+            if (t0 >= c.total()) break;
+            const float x = area.getX() + (float) (t0 * pps), w = juce::jmax (2.0f, (float) ((t1 - t0) * pps) - 1.0f);
+            const float y = area.getBottom() - (float) (n.pitch - lo) * rowH;
+            g.fillRect (x, y - rowH, w, juce::jmax (1.5f, rowH - 0.5f));
+        }
+}
+
+// zoomed out: the peak overview (exact per 256 samples); zoomed in: the samples themselves
 inline void Timeline::drawWave (juce::Graphics& g, const Clip& c, juce::Rectangle<int> rc, juce::Rectangle<int> cb,
                                 float alpha) const
 {
@@ -1099,29 +1598,119 @@ inline void Timeline::drawWave (juce::Graphics& g, const Clip& c, juce::Rectangl
 
     const float* l = a.getReadPointer (0);
     const float* r = a.getReadPointer (1);
-    const auto wave = rc.withTrimmedTop (14).reduced (0, 2);
+    const auto wave = rc.withTrimmedTop ((int) juce::jmin (15.0f, (float) rc.getHeight() * 0.3f)).reduced (0, 2);
     const float mid = (float) wave.getCentreY(), half = (float) wave.getHeight() * 0.5f;
     const float gain = juce::Decibels::decibelsToGain (c.gainDb);
     const int x0 = juce::jmax (rc.getX(), cb.getX()), x1 = juce::jmin (rc.getRight(), cb.getRight());
+
+    const bool overview = c.src->rate / pps >= 2.0 * Peaks::block;
+    const Peaks* peaks = overview ? &peaksFor (c.src) : nullptr;
 
     g.setColour (juce::Colours::white.withAlpha (0.55f * alpha));
     for (int x = x0; x < x1; ++x)
     {
         const double rel = (double) (x - rc.getX()) / pps;
-        const double s0 = (c.offset + (c.looped() ? std::fmod (rel, c.length) : rel)) * c.src->rate;
-        const int i0 = (int) juce::jlimit (0.0, (double) (len - 1), s0);
-        const int i1 = (int) juce::jlimit ((double) (i0 + 1), (double) len, std::ceil (s0 + c.src->rate / pps));
-        const int step = juce::jmax (1, (i1 - i0) / 24);
+        const double s0 = (c.offset + clipSourceTime (c, rel)) * c.src->rate;
+        const double s1 = (c.offset + clipSourceTime (c, rel + 1.0 / pps)) * c.src->rate;
+        const int i0 = (int) juce::jlimit (0.0, (double) (len - 1), juce::jmin (s0, s1));
+        const int i1 = (int) juce::jlimit ((double) (i0 + 1), (double) len, std::ceil (juce::jmax (s0, s1, s0 + 1.0)));
 
         float lo = 0.0f, hi = 0.0f;
-        for (int i = i0; i < i1; i += step)
+        if (peaks != nullptr)
         {
-            lo = juce::jmin (lo, l[i], r[i]);
-            hi = juce::jmax (hi, l[i], r[i]);
+            const int b0 = i0 / Peaks::block, b1 = juce::jmin ((int) peaks->lo.size(), (i1 + Peaks::block - 1) / Peaks::block);
+            for (int b = b0; b < b1; ++b)
+            {
+                lo = juce::jmin (lo, peaks->lo[(size_t) b]);
+                hi = juce::jmax (hi, peaks->hi[(size_t) b]);
+            }
         }
+        else
+            for (int i = i0; i < i1; ++i)
+            {
+                lo = juce::jmin (lo, l[i], r[i]);
+                hi = juce::jmax (hi, l[i], r[i]);
+            }
         const float env = clipEnvelope (c, rel, gain);
         lo = juce::jmax (-1.0f, lo * env);
         hi = juce::jmin (1.0f, hi * env);
         g.fillRect ((float) x, mid - hi * half, 1.0f, juce::jmax (1.0f, (hi - lo) * half));
     }
+}
+
+// --- MIDI regions ---
+
+// the piano roll (or, on a Drum Rack track, the step sequencer) of a MIDI region; one editor window at a time
+inline void Timeline::openMidiEditor (int id)
+{
+    Row* row = nullptr;
+    size_t index = 0;
+    if (! find (id, row, index)) return;
+
+    MidiHost host;
+    host.engine = &engine;
+    juce::Component::SafePointer<Timeline> safe (this);
+    host.get = [safe, id] () -> std::optional<Clip>
+    {
+        Row* r = nullptr;
+        size_t i = 0;
+        if (safe == nullptr || ! safe->find (id, r, i)) return std::nullopt;
+        return r->clips[i];
+    };
+    host.channel = [safe, id] () -> Channel*
+    {
+        Row* r = nullptr;
+        size_t i = 0;
+        return safe != nullptr && safe->find (id, r, i) ? r->ch : nullptr;
+    };
+    host.commit = [safe, id] (std::shared_ptr<const MidiData> m)
+    {
+        if (safe == nullptr) return;
+        safe->change ([id, m] (size_t, std::vector<Clip>& list)
+        {
+            for (auto& c : list)
+                if (c.id == id) { c.midi = m; return true; }
+            return false;
+        });
+    };
+    host.playStop = [safe] { if (safe != nullptr) { if (safe->engine.playing) safe->engine.stopOrRewind(); else safe->engine.play(); } };
+
+    const bool drums = row->ch->instrument != nullptr && dynamic_cast<DrumRack*> (row->ch->instrument->plugin.get()) != nullptr;
+    engine.liveTarget = row->ch;
+    midiEditor = std::make_unique<MidiEditorWindow> (host, drums, row->ch->name + " - " + row->clips[index].title());
+    midiEditor->toFront (true);
+}
+
+// an empty MIDI region of one bar at `at` (seconds); opened in its editor
+inline void Timeline::newMidiRegion (Row& r, double at, bool open)
+{
+    const double bar = engine.beatSeconds() * engine.beats.load();
+    auto clip = engine.makeClip (silentSource ("MIDI"), at);
+    clip.length = bar;
+    clip.name = "MIDI";
+    clip.midi = std::make_shared<MidiData>();
+    const int id = clip.id;
+    Channel* ch = r.ch;
+    change ([ch, clip, this] (size_t row, std::vector<Clip>& list)
+    {
+        if (rows[(int) row]->ch != ch) return false;
+        list.push_back (clip);
+        return true;
+    });
+    picked = { id };
+    focus = ch;
+    if (open) openMidiEditor (id);
+}
+
+// every note of the selected MIDI regions starts on the grid (beats)
+inline void Timeline::quantizeMidi (double grid)
+{
+    edit ([grid] (Clip& c)
+    {
+        if (c.midi == nullptr) return;
+        auto m = std::make_shared<MidiData> (*c.midi);
+        for (auto& n : m->notes) n.beat = juce::jmax (0.0, std::round (n.beat / grid) * grid);
+        m->sort();
+        c.midi = m;
+    });
 }

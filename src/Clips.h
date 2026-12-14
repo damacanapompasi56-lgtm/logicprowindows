@@ -16,16 +16,24 @@ struct Source
 
 struct RevSetup; // Reverse Reverb settings, see ReverseReverb.h
 
-// the Event FX chain of a region as plain data: copied with the region and saved in the project
+// the Event FX of a region as plain data: copied with the region and saved in the project. two separate chains with no
+// slot limit: chain 0 runs before the channel strip (only the region's sound), chain 1 after it (the channel's signal
+// while the region plays). each chain can be switched off as a whole
 struct EventSetup
 {
-    static constexpr int numSlots = 6;
     struct Slot { juce::PluginDescription desc; juce::MemoryBlock state; bool bypass = false; }; // empty desc.name = empty slot
-    Slot slots[numSlots];
-    bool post = false; // false = Pre-Strip, true = Post-Strip
+    std::vector<Slot> chain[2];
+    bool off[2] { false, false };
+
+    bool empty (int k) const
+    {
+        for (auto& s : chain[k]) if (s.desc.name.isNotEmpty()) return false;
+        return true;
+    }
 };
 
 struct EventRuntime; // the live plug-ins of such a chain, see Engine.h
+struct MidiData;     // the notes of a MIDI region, see Midi.h
 
 // a region: seconds on the timeline, seconds into the source, duration
 struct Clip
@@ -41,9 +49,11 @@ struct Clip
     float gainDb = 0.0f, semis = 0.0f;
     int curveIn = 0, curveOut = 0;
     bool reverse = false, mute = false, lock = false;
+    bool speedIn = false, speedOut = false; // fade in = tape speeding up from a stop, fade out = tape stop
     std::shared_ptr<const RevSetup> rev; // only on a Reverse Reverb region: how to render it again
     std::shared_ptr<const EventSetup> fx; // Event FX: the chain that only this region's sound passes through
     std::shared_ptr<EventRuntime> run;    // its live plug-ins; the engine sets this, a copy of a region never shares them
+    std::shared_ptr<const MidiData> midi; // a MIDI region (src is then silent); never changed in place, edits make a new one
 
     bool looped() const { return span > length; }
     double total() const { return juce::jmax (length, span); }
@@ -56,12 +66,13 @@ struct Clip
 inline bool hasFx (const Clip& c, bool active = false)
 {
     if (c.fx != nullptr)
-        for (auto& s : c.fx->slots)
-            if (s.desc.name.isNotEmpty() && ! (active && s.bypass)) return true;
+        for (int k = 0; k < 2; ++k)
+            for (auto& s : c.fx->chain[k])
+                if (s.desc.name.isNotEmpty() && ! (active && (s.bypass || c.fx->off[k]))) return true;
     return false;
 }
 
-inline const juce::StringArray fadeCurves { "Linear", "Equal Power", "S-Curve", "Exponential" };
+inline const juce::StringArray fadeCurves { "Linear", "Equal Power", "S-Curve", "Exponential", "Logaritmik" };
 
 inline float fadeShape (int curve, double x)
 {
@@ -69,7 +80,27 @@ inline float fadeShape (int curve, double x)
     if (curve == 1) return std::sin (f * pi * 0.5f);
     if (curve == 2) return 0.5f - 0.5f * std::cos (f * pi);
     if (curve == 3) return f * f;
+    if (curve == 4) return std::log10 (1.0f + 9.0f * f); // fast start, slow end
     return f;
+}
+
+// seconds into the region's audio (after the offset) for t seconds into the region on the timeline. normally the same;
+// a looped region wraps; Speed Down slows the tape to a stop over the fade out (the pitch falls with it), Speed Up
+// starts from a stop over the fade in. both keep the rest of the region in time
+inline double clipSourceTime (const Clip& c, double t)
+{
+    if (c.looped()) return std::fmod (t, c.length);
+    if (c.speedOut && c.fadeOut > 0.0 && t > c.total() - c.fadeOut)
+    {
+        const double base = c.total() - c.fadeOut, u = juce::jmin (1.0, (t - base) / c.fadeOut);
+        return base + c.fadeOut * (u - 0.5 * u * u); // speed 1 - u
+    }
+    if (c.speedIn && c.fadeIn > 0.0 && t < c.fadeIn)
+    {
+        const double u = juce::jmax (0.0, t / c.fadeIn);
+        return c.fadeIn * 0.5 * (1.0 + u * u); // speed u; meets the normal position at the end of the fade
+    }
+    return t;
 }
 
 // gain of the region `rel` seconds after its start
@@ -102,7 +133,7 @@ inline void mixClip (const Clip& c, float* const* out, int n, juce::int64 s0, do
         if (rel < 0.0 || rel >= totalS) continue;
 
         const double t = rel / sampleRate;
-        const double sp = (c.offset + (c.looped() ? std::fmod (t, c.length) : t)) * src.rate;
+        const double sp = (c.offset + clipSourceTime (c, t)) * src.rate;
         const int a = (int) sp;
         if (a < 0 || a >= len) continue;
         const int b = juce::jmin (a + 1, len - 1);
@@ -271,6 +302,38 @@ inline std::vector<int> flattenLoop (std::vector<Clip>& clips, int id, const std
     return {};
 }
 
+// Strip Silence: the parts of `audio` that are sound, as (start, end) in seconds. a gap is where the level stays under
+// the threshold for at least minSilence; every sound keeps `pre` before it and `post` after it, so word starts, breaths
+// and tails are not cut. a gap that the padding closes is no gap
+inline std::vector<std::pair<double, double>> findSounds (const juce::AudioBuffer<float>& audio, double rate, float thresholdDb,
+                                                         double minSilence, double pre, double post)
+{
+    const int n = audio.getNumSamples(), win = juce::jmax (1, (int) (rate * 0.01)), hop = juce::jmax (1, win / 2);
+    const float limit = juce::Decibels::decibelsToGain (thresholdDb);
+    std::vector<std::pair<double, double>> loud; // windows over the threshold, merged
+    for (int i = 0; i < n; i += hop)
+    {
+        float peak = 0.0f;
+        for (int ch = 0; ch < audio.getNumChannels(); ++ch)
+            peak = juce::jmax (peak, audio.getMagnitude (ch, i, juce::jmin (win, n - i)));
+        if (peak < limit) continue;
+        const double a = i / rate, b = juce::jmin (n, i + win) / rate;
+        if (! loud.empty() && a - loud.back().second < minSilence) loud.back().second = b; // gap too short: same sound
+        else loud.push_back ({ a, b });
+    }
+
+    std::vector<std::pair<double, double>> keep;
+    const double total = n / rate;
+    for (auto [a, b] : loud)
+    {
+        a = juce::jmax (0.0, a - pre);
+        b = juce::jmin (total, b + post);
+        if (! keep.empty() && a <= keep.back().second) keep.back().second = juce::jmax (keep.back().second, b);
+        else keep.push_back ({ a, b });
+    }
+    return keep;
+}
+
 inline bool clipSelfTest()
 {
     auto s = std::make_shared<Source>();
@@ -299,5 +362,35 @@ inline bool clipSelfTest()
     c.span = 0.0;
     c.mute = true;
     ok = ok && renderClips ({ c }, 0.0, 1.0, 44100.0).getMagnitude (0, 44100) == 0.0f;
+
+    // tape stop: normal speed into the fade, slowing to a stop; half the fade's audio is played. speed up meets the
+    // normal position at the end of the fade
+    c.mute = false;
+    c.fadeIn = 0.0;
+    c.fadeOut = 0.4;
+    c.speedOut = true;
+    ok = ok && std::abs (clipSourceTime (c, 0.6) - 0.6) < 1.0e-9 && std::abs (clipSourceTime (c, 1.0) - 0.8) < 1.0e-9
+            && clipSourceTime (c, 0.9) > clipSourceTime (c, 0.8);
+    c.speedOut = false;
+    c.fadeIn = 0.2;
+    c.speedIn = true;
+    ok = ok && std::abs (clipSourceTime (c, 0.2) - 0.2) < 1.0e-9 && std::abs (clipSourceTime (c, 0.0) - 0.1) < 1.0e-9;
+    for (int curve = 0; curve < fadeCurves.size(); ++curve)
+        ok = ok && std::abs (fadeShape (curve, 0.0)) < 1.0e-6f && std::abs (fadeShape (curve, 1.0) - 1.0f) < 1.0e-4f;
+
+    // strip silence: two bursts 1 s apart are two sounds; a 50 ms gap is not a gap
+    juce::AudioBuffer<float> words (2, 44100 * 3);
+    words.clear();
+    auto burst = [&words] (double from, double to)
+    {
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = (int) (from * 44100); i < (int) (to * 44100); ++i) words.setSample (ch, i, 0.5f * std::sin (0.1f * (float) i));
+    };
+    burst (0.5, 0.8);
+    burst (0.85, 1.0);
+    burst (2.0, 2.3);
+    const auto parts = findSounds (words, 44100.0, -40.0f, 0.2, 0.02, 0.05);
+    ok = ok && parts.size() == 2 && std::abs (parts[0].first - 0.48) < 0.02 && parts[0].second > 1.0 && parts[0].second < 1.1
+            && std::abs (parts[1].first - 1.98) < 0.02;
     return ok;
 }

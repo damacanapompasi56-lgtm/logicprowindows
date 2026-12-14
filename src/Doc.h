@@ -1,11 +1,14 @@
 #pragma once
 #include "Engine.h"
 
+// graphite surfaces, blue for selection and active state (as in Logic), amber kept for warnings and tempo.
+// spacing follows a 4 / 8 px grid; corners 3-6 px; 1 px dark seams with a faint light edge above
 namespace theme
 {
-    inline const juce::Colour bg { 0xff1b2027 }, panel { 0xff222933 }, slot { 0xff343e4c },
-        text { 0xffdde3ea }, dim { 0xff8591a0 }, accent { 0xfff0a030 }, signal { 0xff23877f },
-        mute { 0xff4fb8d8 }, solo { 0xfff0a030 }, rec { 0xffe0485a };
+    inline const juce::Colour bg { 0xff1b1e22 }, panel { 0xff262a30 }, slot { 0xff363b43 },
+        text { 0xffe3e7ec }, dim { 0xff8b939d }, accent { 0xff3d8ef0 }, signal { 0xff2b6cc4 },
+        mute { 0xff4fb8d8 }, solo { 0xffe8c22a }, rec { 0xffe0485a }, amber { 0xfff0a030 },
+        seam { 0xff0b0d10 }, well { 0xff111418 };
 }
 
 // undo history and the unsaved-changes flag; message thread only.
@@ -21,6 +24,11 @@ struct Doc
 
     void push (Fn undo, Fn redo)
     {
+        if (group != nullptr) // inside a group: collected, pushed as one step when the group ends
+        {
+            group->push_back (Step { std::move (undo), std::move (redo) });
+            return;
+        }
         done.push_back (Step { std::move (undo), std::move (redo) });
         if (done.size() > 200) done.erase (done.begin());
         undone.clear();
@@ -28,6 +36,26 @@ struct Doc
     }
 
     void touch() { dirty = true; } // a change that has no undo
+
+    // everything pushed while a Group lives becomes one undo step (undone in reverse order)
+    struct Group
+    {
+        explicit Group (Doc& d) : doc (d)
+        {
+            if (doc.group == nullptr) { doc.group = std::make_shared<std::vector<Step>>(); owner = true; }
+        }
+        ~Group()
+        {
+            if (! owner) return;
+            auto steps = std::move (doc.group);
+            doc.group = nullptr;
+            if (steps->empty()) return;
+            doc.push ([steps] { for (auto it = steps->rbegin(); it != steps->rend(); ++it) it->undo(); },
+                      [steps] { for (auto& s : *steps) s.redo(); });
+        }
+        Doc& doc;
+        bool owner = false;
+    };
     void clear() { done.clear(); undone.clear(); }
     bool undo() { return step (done, undone, true); }
     bool redo() { return step (undone, done, false); }
@@ -70,15 +98,19 @@ struct Doc
               [p = &e, ch = &c, k, next] { p->setPoints (*ch, k, next); });
     }
 
-    // the old insert stays alive in the history, so undo can bring it back
+    // the old insert stays alive in the history, so undo can bring it back. a playing insert fades out first
+    // (the engine finishes the swap a moment later), so changing plug-ins never clicks
     void replaceInsert (Engine& e, Channel& c, int i, std::unique_ptr<Insert> next)
     {
-        auto held = std::make_shared<std::unique_ptr<Insert>> (e.exchange (c, i, std::move (next)));
-        auto flip = [p = &e, ch = &c, i, held] { p->swapInsert (*ch, i, *held); };
+        auto held = std::make_shared<std::unique_ptr<Insert>> (std::move (next));
+        auto flip = [p = &e, ch = &c, i, held] { p->swapSmooth (*ch, i, held); };
+        flip();
         push (flip, flip);
     }
 
 private:
+    std::shared_ptr<std::vector<Step>> group;
+
     bool step (std::vector<Step>& from, std::vector<Step>& to, bool back)
     {
         if (from.empty()) return false;

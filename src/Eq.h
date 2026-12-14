@@ -1,6 +1,8 @@
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_dsp/juce_dsp.h>
+#include "Fonts.h"
+#include "AppInfo.h"
 
 // built-in 8-band EQ; it lives in an insert slot like any plug-in, so bypass, undo and saving come for free
 // shortcut: no host parameters, so no automation and no undo of single points
@@ -28,7 +30,7 @@ public:
     {
         juce::PluginDescription d;
         d.name = "Channel EQ";
-        d.pluginFormatName = d.manufacturerName = d.fileOrIdentifier = "MixDesk";
+        d.pluginFormatName = d.manufacturerName = d.fileOrIdentifier = BUILTIN_FORMAT;
         return d;
     }
 
@@ -157,7 +159,7 @@ public:
         g.fillAll (juce::Colour (0xff2d2d2d));
         g.setColour (juce::Colour (0xff161616));
         g.fillRect (r);
-        g.setFont (juce::Font (juce::FontOptions (10.0f)));
+        g.setFont (Fonts::regular (10.0f));
 
         {
             const juce::Graphics::ScopedSaveState clip (g);

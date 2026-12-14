@@ -3,80 +3,127 @@
 #include "Doc.h"
 #include "RevDialog.h"
 #include "EventFx.h"
+#include "Shortcuts.h"
+#include "ChannelPreset.h"
+#include "RegionDialogs.h"
+#include "StepSeq.h"
 
-inline juce::Colour autoColour (int mode)
+// what the Tracks area and the mixer ask the main window to do with channels (add, remove, copy, presets)
+struct ChannelActions
 {
-    static const juce::uint32 cols[] { 0xff2c303a, 0xff3d8f5a, 0xffc9892f, 0xffc9892f, 0xffc23b3b };
-    return juce::Colour (cols[juce::jlimit (0, 4, mode)]);
+    std::function<void (ChannelKind, Channel*)> add; // kind, after this channel (nullptr = at the end)
+    std::function<void (Channel*)> addDrums;          // an instrument channel with the Drum Rack and a one-bar pattern
+    std::function<void (Channel&, juce::Component&)> chooseInstrument; // the instrument list for an instrument channel
+    std::function<void (Channel&)> showInstrument;    // the instrument's own window
+    std::function<void (Channel&)> remove, duplicate, changed, savePreset;
+    std::function<void (Channel&, juce::PopupMenu&)> presetItems; // "Preset Yükle" entries
+};
+
+// the four "add channel" entries used by every empty-area menu
+inline void addChannelItems (juce::PopupMenu& m, ChannelActions& a, Channel* after)
+{
+    if (! a.add) return;
+    m.addItem (tr ("Audio kanalı ekle"), [&a, after] { a.add (ChannelKind::audio, after); });
+    m.addItem (tr ("Instrument kanalı ekle"), [&a, after] { a.add (ChannelKind::instrument, after); });
+    if (a.addDrums) m.addItem (tr ("Davul kanalı ekle (Drum Rack)"), [&a, after] { a.addDrums (after); });
+    m.addItem (tr ("Aux (FX) kanalı ekle"), [&a, after] { a.add (ChannelKind::aux, after); });
+    m.addItem (tr ("Bus kanalı ekle"), [&a, after] { a.add (ChannelKind::bus, after); });
 }
 
-// Off / Read / Touch / Latch / Write for one channel's faders and plug-in knobs
-inline void showAutoMenu (Engine& e, Doc& d, Channel& c, juce::Component& target, std::function<void()> done)
+// the right-click menu of a channel (track header or mixer strip)
+inline void showChannelMenu (Channel& c, ChannelActions& a, std::function<void()> rename, juce::Component& target)
 {
-    juce::PopupMenu m;
-    for (int i = 0; i < 5; ++i)
-        m.addItem (autoName (i), true, c.autoMode == i, [&e, &d, &c, i, done]
-        {
-            e.setAutoMode (c, i);
-            d.touch();
-            done();
-        });
+    juce::PopupMenu m, presets;
+    m.addItem (tr ("Yeniden adlandır"), rename);
+    if (c.kind == ChannelKind::instrument)
+    {
+        if (a.chooseInstrument)
+            m.addItem (tr ("Enstrüman seç…"), [&c, &a, t = juce::Component::SafePointer<juce::Component> (&target)]
+                       { if (t != nullptr) a.chooseInstrument (c, *t); });
+        if (a.showInstrument) m.addItem (tr ("Enstrüman penceresi"), c.instrument != nullptr, false, [&c, &a] { a.showInstrument (c); });
+        juce::PopupMenu chans;
+        for (int i = 1; i <= 16; ++i)
+            chans.addItem (juce::String (i), true, c.midiChannel == i, [&c, &a, i] { c.midiChannel = i; if (a.changed) a.changed (c); });
+        m.addSubMenu (tr ("MIDI kanalı"), chans);
+    }
+    m.addItem (tr ("Renk…"), [&c, &a, t = juce::Component::SafePointer<juce::Component> (&target)]
+    {
+        if (t != nullptr)
+            showColourPalette (*t, c.colour, [&c, &a] (juce::Colour col) { c.colour = col; if (a.changed) a.changed (c); });
+    });
+    m.addSeparator();
+    if (a.duplicate) m.addItem (tr ("Çoğalt"), [&a, &c] { a.duplicate (c); });
+    if (a.remove) m.addItem (tr ("Kanalı sil"), [&a, &c] { a.remove (c); });
+    m.addSeparator();
+    if (a.savePreset) m.addItem (tr ("Preset kaydet…"), [&a, &c] { a.savePreset (c); });
+    if (a.presetItems) { a.presetItems (c, presets); m.addSubMenu (tr ("Preset yükle"), presets); }
+    m.addSeparator();
+    juce::PopupMenu add;
+    addChannelItems (add, a, &c);
+    m.addSubMenu (tr ("Kanal ekle"), add);
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target));
 }
 
 // the Tracks area: one row per track with its regions, an optional automation lane under each row.
-// regions: click = select (Shift adds, drag on empty space = box), drag = move, Ctrl-drag = copy, right-click = region menu.
-// Cut tool: press, drag to the spot (Shift = fine, Alt flips snap), release to cut.
-// keys: S split, J join, M mute, L loop, Del, Ctrl+A / C / V / D. all region editing lives in RegionOps.h.
+// regions: click = select (Shift adds, drag on empty space = box), drag = move, Alt-drag = copy, right-click = region menu.
+// Cut tool: press, drag to the spot (Shift = fine, Alt flips snap), release to cut. holding Ctrl (settable) gives the
+// Cut tool for as long as it is held. keys: see Shortcuts.h. all region editing lives in RegionOps.h.
+// view: no scroll bars. wheel = scroll, Shift+wheel = sideways, Ctrl+wheel = zoom, Alt+wheel = track height, middle-drag =
+// pan; in the ruler: click = playhead, drag up/down = zoom, sideways = scroll.
 // lane: click = add a point, drag = move it, right-click = delete it, Shift-drag = draw a curve
-class Timeline : public juce::Component, public juce::FileDragAndDropTarget, private juce::ScrollBar::Listener
+class Timeline : public juce::Component, public juce::FileDragAndDropTarget
 {
 public:
     enum Tool { pointer, scissors };
     std::function<void (double)> onZoom; // pixels per second changed from inside (Ctrl+wheel)
-    std::function<void (int)> onSnap;    // the region menu picked a grid: item id of the snap box (1 = Off ... 6 = 1/32)
+    std::function<void (int)> onSnap;    // the region menu picked a grid: 1 = Off ... 6 = 1/32
+    std::function<void (Tool)> onToolShown; // the tool in use changed (also while Ctrl is held), for the toolbar
 
     PluginLibrary* library = nullptr; // VST3 list for the Reverse Reverb window; set by the owner
+    ChannelActions* actions = nullptr; // set by the owner
+    const Shortcuts* shortcuts = nullptr; // which modifier holds the Cut tool; set by the owner
 
-    Timeline (Engine& e, Doc& d) : engine (e), doc (d), hbar (false), vbar (true)
+    Timeline (Engine& e, Doc& d) : engine (e), doc (d)
     {
         addAndMakeVisible (headers);
-        addAndMakeVisible (hbar);
-        addAndMakeVisible (vbar);
-        hbar.setAutoHide (false);
-        vbar.setAutoHide (false);
-        vbar.setSingleStepSize (24.0);
-        hbar.addListener (this);
-        vbar.addListener (this);
-    }
-
-    ~Timeline() override
-    {
-        hbar.removeListener (this);
-        vbar.removeListener (this);
+        setWantsKeyboardFocus (false);
     }
 
     double getZoom() const { return pps; }
 
     void setZoom (double v)
     {
-        pps = juce::jlimit (4.0, 800.0, v);
+        pps = juce::jlimit (4.0, 1200.0, v);
         updateScroll();
         repaint();
         if (onZoom) onZoom (pps);
     }
 
     void setSnap (int division) { snapDiv = division; } // 0 off, -1 bar, else 1/division note
+    int getSnap() const { return snapDiv; }
 
     void setTool (Tool t)
     {
         tool = t;
-        setMouseCursor (t == scissors ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::NormalCursor);
+        showTool();
     }
+
+    Tool getTool() const { return tool; }
+
+    // the tool in effect: the chosen one, or Cut while the temporary modifier is held
+    Tool activeTool() const
+    {
+        if (tool == pointer && shortcuts != nullptr && shortcuts->tempCutHeld (juce::ModifierKeys::currentModifiers))
+            return scissors;
+        return tool;
+    }
+
+    void modifierKeysChanged (const juce::ModifierKeys&) override { showTool(); }
 
     // drop the views before the channels they point to go away
     void clear()
     {
+        midiEditor.reset();
         drag = {};
         rows.clear();
         picked.clear();
@@ -137,7 +184,7 @@ public:
 
         const double pos = engine.position;
         const int px = xOf (pos);
-        if (engine.playing && (px > headW + areaW() - 24 || px < headW))
+        if (engine.playing && drag.kind == Drag::none && (px > headW + areaW() - 24 || px < headW))
         {
             viewStart = juce::jmax (0.0, pos - 0.5);
             updateScroll();
@@ -155,14 +202,63 @@ public:
 
     bool handleKey (const juce::KeyPress& k);
 
+    // for screenshots and manual checks: a generated region on the first track, selected, plus an optional dialog
+    void demo (const juce::String& what)
+    {
+        if (rows.isEmpty()) return;
+        auto src = std::make_shared<Source>();
+        src->rate = 44100.0;
+        src->name = "Demo";
+        src->audio.setSize (2, 44100 * 6);
+        src->audio.clear();
+        juce::Random rnd (3);
+        for (double at : { 0.3, 1.4, 1.9, 3.6, 4.4 })
+            for (int i = 0; i < 22050; ++i)
+                for (int ch = 0; ch < 2; ++ch)
+                    src->audio.setSample (ch, (int) (at * 44100) + i, (rnd.nextFloat() - 0.5f) * 0.8f * std::exp (-i / 9000.0f));
+        auto c = engine.makeClip (src, 1.0);
+        c.fadeIn = 0.4;
+        c.fadeOut = 0.8;
+        c.speedOut = what.contains ("tape");
+        c.gainDb = -3.0f;
+        engine.setClips (*rows[0]->ch, { c });
+        reloadClips();
+        picked = { c.id };
+        hover = c.id;
+        if (what.contains ("silence")) silenceDialog();
+        if (what.contains ("transpose")) transposeDialog();
+        if (what.contains ("reverse")) openReverse (c);
+        if (what.contains ("eventfx")) openEventFx (c.id);
+        if (what.contains ("steps") || what.contains ("piano"))
+            for (auto* r : rows)
+                if (r->ch->kind == ChannelKind::instrument && library != nullptr)
+                {
+                    juce::String error;
+                    if (what.contains ("steps"))
+                        if (auto rack = engine.makeInsert (library->format, DrumRack::describe(), error)) engine.setInstrument (*r->ch, std::move (rack));
+                    newMidiRegion (*r, 0.0, false);
+                    auto list = engine.getClips (*r->ch);
+                    auto notes = std::make_shared<MidiData>();
+                    for (int s = 0; s < 16; s += what.contains ("steps") ? 4 : 1)
+                        notes->notes.push_back ({ s * 0.25, 0.25, what.contains ("steps") ? 36 : 60 + (s * 5) % 12, 0.5f + 0.03f * (float) s });
+                    if (what.contains ("steps")) for (int s = 2; s < 16; s += 2) notes->notes.push_back ({ s * 0.25, 0.25, 39, 0.7f });
+                    notes->sort();
+                    list.back().midi = notes;
+                    engine.setClips (*r->ch, list);
+                    reloadClips();
+                    openMidiEditor (list.back().id);
+                    break;
+                }
+        repaint();
+    }
+    bool command (int id); // a region command from Shortcuts (split, join, ...); false if it does not apply here
+
     // asks for audio files and puts them on the selected track at the playhead
     void importDialog() { importAt (engine.position); }
 
     void resized() override
     {
-        headers.setBounds (0, rulerH, headW, getHeight() - rulerH - sb);
-        vbar.setBounds (getWidth() - sb, rulerH, sb, getHeight() - rulerH - sb);
-        hbar.setBounds (headW, getHeight() - sb, getWidth() - headW - sb, sb);
+        headers.setBounds (0, rulerH, headW, getHeight() - rulerH);
         updateScroll();
         placeHeaders();
     }
@@ -172,20 +268,49 @@ public:
         g.fillAll (theme::bg);
         const auto cb = g.getClipBounds();
 
-        g.setColour (theme::panel);
+        // ruler: a slightly raised strip with bar numbers
+        g.setGradientFill (juce::ColourGradient (theme::panel.brighter (0.06f), 0.0f, 0.0f, theme::panel.darker (0.08f), 0.0f,
+                                                 (float) rulerH, false));
         g.fillRect (0, 0, getWidth(), rulerH);
+        g.setColour (juce::Colour (0xff0b0d10));
+        g.fillRect (0, rulerH - 1, getWidth(), 1);
         {
             juce::Graphics::ScopedSaveState ss (g);
             if (g.reduceClipRegion (headW, 0, areaW(), rulerH))
             {
-                g.setFont (juce::Font (juce::FontOptions (11.0f)));
+                g.setFont (Fonts::regular (11.0f));
                 drawGrid (g, juce::Rectangle<int> (headW, 0, areaW(), rulerH).getIntersection (cb), true);
+                for (auto& m : engine.markers) // markers: a flag in the ruler
+                {
+                    const int x = xOf (m.t);
+                    if (x < headW - 60 || x > getWidth()) continue;
+                    g.setColour (theme::accent.withAlpha (0.9f));
+                    g.fillRect (x, rulerH - 12, 1, 12);
+                    g.setFont (Fonts::medium (10.0f));
+                    const int w = juce::jmin (120, (int) Fonts::tabularWidth (m.name, Fonts::medium (10.0f)) + 10);
+                    g.fillRoundedRectangle ((float) x, (float) rulerH - 12.0f, (float) w, 11.0f, 2.0f);
+                    g.setColour (juce::Colour (0xff101317));
+                    g.drawText (m.name, x + 4, rulerH - 12, w - 6, 11, juce::Justification::centredLeft, true);
+                }
             }
+        }
+        if (zoomDrag) // the ruler is a zoom handle while dragging up/down
+        {
+            g.setColour (theme::accent.withAlpha (0.12f));
+            g.fillRect (headW, 0, areaW(), rulerH - 1);
         }
         {
             juce::Graphics::ScopedSaveState ss (g);
             if (g.reduceClipRegion (headW, rulerH, areaW(), areaH()))
                 paintTracks (g);
+        }
+
+        if (rows.isEmpty())
+        {
+            g.setColour (theme::dim);
+            g.setFont (Fonts::regular (14.0f));
+            g.drawText (tr ("Proje boş. Kanal eklemek için buraya sağ tıklayın."),
+                        juce::Rectangle<int> (headW, rulerH, areaW(), juce::jmin (areaH(), 200)), juce::Justification::centred);
         }
 
         const int px = xOf (engine.position);
@@ -203,14 +328,23 @@ public:
     void mouseDoubleClick (const juce::MouseEvent& e) override; // on a Reverse Reverb region: its settings again
     void mouseDrag (const juce::MouseEvent& e) override;
     void mouseUp (const juce::MouseEvent& e) override;
+    void mouseMove (const juce::MouseEvent& e) override;
 
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
     {
+        const float dy = w.deltaY != 0.0f ? w.deltaY : w.deltaX;
         if (e.mods.isCtrlDown() || e.mods.isCommandDown())
         {
             const double t = tOf (e.x);
-            setZoom (pps * (w.deltaY > 0.0f ? 1.2 : 1.0 / 1.2));
+            setZoom (pps * (dy > 0.0f ? 1.2 : 1.0 / 1.2));
             viewStart = juce::jmax (0.0, t - (e.x - headW) / pps);
+        }
+        else if (e.mods.isAltDown()) // all tracks taller or shorter
+        {
+            const double k = dy > 0.0f ? 1.15 : 1.0 / 1.15;
+            for (auto* r : rows) r->ch->height = juce::jlimit (minTrackH, maxTrackH, (int) std::lround (r->ch->height * k));
+            layoutRows();
+            doc.touch();
         }
         else if (e.mods.isShiftDown() || w.deltaX != 0.0f)
             viewStart = juce::jmax (0.0, viewStart - (double) (w.deltaX != 0.0f ? -w.deltaX : w.deltaY) * 256.0 / pps);
@@ -224,13 +358,17 @@ public:
 
     bool isInterestedInFileDrag (const juce::StringArray& files) override
     {
-        return files.size() > 0 && juce::File (files[0]).hasFileExtension ("wav;mp3;flac");
+        return files.size() > 0 && juce::File (files[0]).hasFileExtension ("wav;mp3;flac;aif;aiff");
     }
 
     void filesDropped (const juce::StringArray& files, int x, int y) override
     {
         auto* r = rowAtY (y);
-        if (r == nullptr && ! rows.isEmpty()) r = rows[0];
+        if (r == nullptr && actions != nullptr && actions->add) // dropped below the tracks: a new audio track for it
+        {
+            actions->add (ChannelKind::audio, nullptr);
+            r = rows.isEmpty() ? nullptr : rows.getLast();
+        }
         if (r == nullptr) return;
 
         double t = juce::jmax (0.0, snap (tOf (x)));
@@ -244,93 +382,200 @@ public:
     }
 
 private:
-    static constexpr int headW = 190, rulerH = 26, trackH = 76, laneH = 84, sb = 10;
+    static constexpr int headW = 210, rulerH = 28, laneH = 84, minTrackH = 36, maxTrackH = 320;
 
     struct Row;
 
-    // name, record arm, mute, solo, automation mode and lane for one track
-    struct Header : juce::Component
+    // name (double-click to rename), colour bar (click: palette), M S R, automation lane and mode; the bottom edge
+    // drags the track height; right-click: the channel menu
+    struct Header : juce::Component, private juce::Timer
     {
-        Header (Timeline& t, Channel& c) : owner (t), ch (c)
+        Header (Timeline& t, Channel& c) : owner (t), ch (c), autoBtn (t.engine, t.doc, c)
         {
             name.setText (c.name, juce::dontSendNotification);
-            name.setInterceptsMouseClicks (false, false);
+            name.setFont (Fonts::regular (12.5f));
+            name.setColour (juce::Label::textColourId, theme::text);
+            name.setColour (juce::TextEditor::highlightColourId, theme::accent.withAlpha (0.4f));
+            name.setEditable (false, true, false); // double-click renames
+            name.addMouseListener (this, false);
+            name.onTextChange = [this]
+            {
+                const auto n = name.getText().trim();
+                if (n.isNotEmpty() && n != ch.name)
+                {
+                    ch.name = n;
+                    if (owner.actions != nullptr && owner.actions->changed) owner.actions->changed (ch);
+                }
+                name.setText (ch.name, juce::dontSendNotification);
+            };
             addAndMakeVisible (name);
 
             arm.setColour (juce::TextButton::buttonOnColourId, theme::rec);
             mute.setColour (juce::TextButton::buttonOnColourId, theme::mute);
             solo.setColour (juce::TextButton::buttonOnColourId, theme::solo);
             show.setColour (juce::TextButton::buttonOnColourId, theme::accent);
-            arm.setTooltip ("Record enable");
-            show.setTooltip ("Show automation lane");
-            mode.setTooltip ("Automation mode");
-            lane.setTooltip ("Automation lane: volume, pan or a plug-in parameter");
+            for (auto* b : { &mute, &solo }) b->setColour (juce::TextButton::textColourOnId, juce::Colour (0xff15181c));
+            arm.setTooltip (tr ("Kayda hazırla"));
+            mute.setTooltip (tr ("Sessiz"));
+            solo.setTooltip ("Solo");
+            show.setTooltip (tr ("Otomasyon şeridini göster"));
+            lane.setTooltip (tr ("Otomasyon şeridi: volume, pan ya da bir plug-in parametresi"));
 
             for (auto* b : { &arm, &mute, &solo, &show })
                 b->setClickingTogglesState (true);
-            for (auto* b : { &arm, &mute, &solo, &show, &mode, &lane })
+            for (auto* b : { &arm, &mute, &solo, &show, &lane })
             {
                 b->setWantsKeyboardFocus (false);
                 addAndMakeVisible (b);
             }
+            addAndMakeVisible (autoBtn);
+            autoBtn.onChange = [this] { sync(); };
 
             arm.onClick = [this] { ch.armed = arm.getToggleState(); };
             mute.onClick = [this] { owner.doc.flag (ch.mute, mute.getToggleState()); };
             solo.onClick = [this] { owner.doc.flag (ch.solo, solo.getToggleState()); };
             show.onClick = [this] { owner.setOpen (ch, show.getToggleState()); };
-            mode.onClick = [this]
-            {
-                juce::Component::SafePointer<Header> safe (this);
-                showAutoMenu (owner.engine, owner.doc, ch, mode, [safe] { if (safe != nullptr) safe->sync(); });
-            };
             lane.onClick = [this] { owner.pickLane (ch, lane); };
+            startTimerHz (5);
         }
 
         void sync()
         {
+            name.setText (ch.name, juce::dontSendNotification);
             arm.setToggleState (ch.armed, juce::dontSendNotification);
             mute.setToggleState (ch.mute, juce::dontSendNotification);
             solo.setToggleState (ch.solo, juce::dontSendNotification);
-            const int m = ch.autoMode;
-            mode.setButtonText (autoName (m));
-            mode.setColour (juce::TextButton::buttonColourId, autoColour (m));
             if (auto* r = owner.rowFor (&ch))
             {
                 lane.setButtonText (r->laneName);
                 show.setToggleState (r->open, juce::dontSendNotification);
             }
+            repaint();
         }
 
         void paint (juce::Graphics& g) override
         {
-            g.setColour (theme::panel);
-            g.fillRect (getLocalBounds().withTrimmedBottom (1));
+            const bool focused = owner.focus == &ch;
+            const auto b = getLocalBounds();
+            const int h = ch.height;
+            auto bg = focused ? juce::Colour (0xff2c323a) : theme::panel;
+            g.setGradientFill (juce::ColourGradient (bg.brighter (0.04f), 0.0f, 0.0f, bg.darker (0.06f), 0.0f, (float) h, false));
+            g.fillRect (b.withHeight (h));
+            if (b.getHeight() > h)
+            {
+                g.setColour (theme::bg.brighter (0.03f));
+                g.fillRect (b.withTrimmedTop (h));
+            }
+            g.setColour (juce::Colour (0xff0b0d10));
+            g.fillRect (0, h - 1, b.getWidth(), 1);
+            g.fillRect (b.getWidth() - 1, 0, 1, b.getHeight());
+            g.setColour (juce::Colours::white.withAlpha (0.04f));
+            g.fillRect (0, 0, b.getWidth(), 1);
+
+            // colour bar (click: palette) and the track number
+            const auto bar = colourBar().toFloat();
             g.setColour (ch.colour);
-            g.fillRect (0, 0, 4, getHeight() - 1);
+            g.fillRoundedRectangle (bar, 2.0f);
+            g.setColour (theme::dim);
+            g.setFont (Fonts::regular (10.0f));
+            const int number = owner.rows.indexOf (owner.rowFor (&ch)) + 1;
+            g.drawText (juce::String (number), 12, 6, 18, 14, juce::Justification::centredLeft);
+            if (ch.kind == ChannelKind::instrument)
+            {
+                g.setColour (kindColour (ChannelKind::instrument).withAlpha (0.8f));
+                g.setFont (Fonts::semibold (8.0f));
+                g.drawText ("INST", 10, 22, 26, 10, juce::Justification::centredLeft);
+            }
         }
+
+        juce::Rectangle<int> colourBar() const { return { 3, 3, 5, juce::jmax (8, ch.height - 6) }; }
 
         void resized() override
         {
-            auto r = getLocalBounds().reduced (6, 4).withTrimmedLeft (4);
-            auto top = r.removeFromTop (24);
-            solo.setBounds (top.removeFromRight (26).reduced (1, 0));
-            mute.setBounds (top.removeFromRight (26).reduced (1, 0));
-            arm.setBounds (top.removeFromRight (26).reduced (1, 0));
-            name.setBounds (top);
+            auto r = getLocalBounds().withHeight (ch.height).reduced (6, 5).withTrimmedLeft (26);
+            auto top = r.removeFromTop (22);
+            show.setBounds (top.removeFromRight (22).reduced (1, 0));
+            solo.setBounds (top.removeFromRight (22).reduced (1, 0));
+            mute.setBounds (top.removeFromRight (22).reduced (1, 0));
+            const bool track = ch.kind == ChannelKind::audio || ch.kind == ChannelKind::instrument;
+            arm.setVisible (track);
+            if (track) arm.setBounds (top.removeFromRight (22).reduced (1, 0));
+            name.setBounds (top.withTrimmedRight (4));
 
-            r.removeFromTop (4);
-            auto row = r.removeFromTop (24);
-            show.setBounds (row.removeFromRight (26).reduced (1, 0));
-            mode.setBounds (row.removeFromLeft (56).reduced (1, 0));
-            lane.setBounds (row.reduced (1, 0));
+            const bool roomy = ch.height >= 58;
+            autoBtn.setVisible (roomy);
+            lane.setVisible (roomy);
+            if (roomy)
+            {
+                r.removeFromTop (5);
+                auto row = r.removeFromTop (20);
+                autoBtn.setBounds (row.removeFromLeft (64));
+                row.removeFromLeft (4);
+                lane.setBounds (row.reduced (0, 1));
+            }
         }
 
-        void mouseDown (const juce::MouseEvent&) override { owner.focus = &ch; }
+        bool onResizeEdge (int y) const { return y >= ch.height - 5 && y <= ch.height + 1; }
+
+        void mouseMove (const juce::MouseEvent& e) override
+        {
+            setMouseCursor (e.eventComponent == this && onResizeEdge (e.y) ? juce::MouseCursor::UpDownResizeCursor
+                                                                           : juce::MouseCursor::NormalCursor);
+        }
+
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            owner.focus = &ch;
+            if (ch.kind == ChannelKind::instrument) owner.engine.liveTarget = &ch; // the keyboard plays the selected track
+            for (auto* r : owner.rows) r->header->repaint();
+            resizing = e.eventComponent == this && onResizeEdge (e.y);
+            startHeight = ch.height;
+            if (e.mods.isPopupMenu())
+            {
+                juce::Component::SafePointer<Header> safe (this);
+                if (owner.actions != nullptr)
+                    showChannelMenu (ch, *owner.actions, [safe] { if (safe != nullptr) safe->name.showEditor(); }, *this);
+                return;
+            }
+            if (e.eventComponent == this && colourBar().expanded (2).contains (e.getPosition()))
+            {
+                auto* a = owner.actions;
+                showColourPalette (*this, ch.colour, [a, c = &ch] (juce::Colour col)
+                {
+                    c->colour = col;
+                    if (a != nullptr && a->changed) a->changed (*c);
+                });
+            }
+        }
+
+        void mouseDrag (const juce::MouseEvent& e) override
+        {
+            if (! resizing) return;
+            ch.height = juce::jlimit (minTrackH, maxTrackH, startHeight + e.getDistanceFromDragStartY());
+            owner.layoutRows();
+            owner.repaint();
+        }
+
+        void mouseUp (const juce::MouseEvent&) override
+        {
+            if (resizing && ch.height != startHeight) owner.doc.touch();
+            resizing = false;
+        }
+
+        void timerCallback() override // mute, solo, arm can change in the mixer
+        {
+            if (mute.getToggleState() != ch.mute.load() || solo.getToggleState() != ch.solo.load()
+                || arm.getToggleState() != ch.armed.load() || name.getText() != ch.name)
+                if (! name.isBeingEdited()) sync();
+        }
 
         Timeline& owner;
         Channel& ch;
         juce::Label name;
-        juce::TextButton arm { "R" }, mute { "M" }, solo { "S" }, show { "A" }, mode { "Off" }, lane { "Volume" };
+        juce::TextButton arm { "R" }, mute { "M" }, solo { "S" }, show { "A" }, lane { "Volume" };
+        AutoButton autoBtn;
+        bool resizing = false;
+        int startHeight = 76;
     };
 
     struct Row
@@ -347,21 +592,38 @@ private:
 
     struct Drag
     {
-        enum Kind { none, ruler, clip, cutting, boxing, point } kind = none;
+        enum Kind { none, ruler, zoom, pan, clip, cutting, boxing, point, gain, fadeIn, fadeOut, trimStart, trimEnd } kind = none;
         Row *from = nullptr, *to = nullptr;
         int id = 0, downX = 0, downY = 0, index = -1;
         double grab = 0.0, start = 0.0, lastT = 0.0; // start: where the dragged region or the cut line is
+        double startPps = 80.0, startView = 0.0, anchorT = 0.0;
+        int startScroll = 0;
         bool copy = false, moved = false, freehand = false;
         std::set<int> kept;                          // boxing: what was selected before the box
         juce::Rectangle<int> box;
+        Clip before;                                 // handle drags: the region as it was
     };
 
     // --- geometry ---
 
-    int areaW() const { return getWidth() - headW - sb; }
-    int areaH() const { return getHeight() - rulerH - sb; }
+    int areaW() const { return getWidth() - headW; }
+    int areaH() const { return getHeight() - rulerH; }
     int xOf (double t) const { return headW + (int) std::lround ((t - viewStart) * pps); }
     double tOf (int x) const { return viewStart + (double) (x - headW) / pps; }
+    int rowTop (const Row& r) const { return rulerH + r.y - scrollY; }
+    int laneTop (const Row& r) const { return rowTop (r) + r.ch->height; }
+
+    juce::Rectangle<int> clipRect (const Row& r, const Clip& c) const
+    {
+        return { xOf (c.start), rowTop (r) + 2, juce::jmax (2, (int) std::lround (c.total() * pps)), r.ch->height - 5 };
+    }
+
+    void showTool()
+    {
+        const auto t = activeTool();
+        setMouseCursor (t == scissors ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::NormalCursor);
+        if (t != shownTool) { shownTool = t; if (onToolShown) onToolShown (t); }
+    }
 
     double snapStep() const
     {
@@ -383,7 +645,7 @@ private:
     {
         for (auto* r : rows)
         {
-            const int top = rulerH + r->y - scrollY;
+            const int top = rowTop (*r);
             if (y >= top && y < top + r->h) return r;
         }
         return nullptr;
@@ -410,14 +672,9 @@ private:
         return nullptr;
     }
 
-    juce::Rectangle<int> clipRect (int top, const Clip& c) const
-    {
-        return { xOf (c.start), top + 3, juce::jmax (2, (int) std::lround (c.total() * pps)), trackH - 7 };
-    }
-
     juce::Rectangle<int> laneBox (const Row& r) const
     {
-        return { headW, rulerH + r.y - scrollY + trackH, areaW(), laneH - 2 };
+        return { headW, laneTop (r), areaW(), laneH - 2 };
     }
 
     float laneY (const Row& r, float v) const
@@ -443,12 +700,13 @@ private:
         for (auto* r : rows)
         {
             r->y = y;
-            r->h = trackH + (r->open ? laneH : 0);
+            r->h = r->ch->height + (r->open ? laneH : 0);
             y += r->h;
         }
         contentH = y;
         updateScroll();
         placeHeaders();
+        for (auto* r : rows) r->header->resized();
     }
 
     void placeHeaders()
@@ -459,23 +717,10 @@ private:
 
     void updateScroll()
     {
-        scrollY = juce::jlimit (0, juce::jmax (0, contentH - areaH()), scrollY);
-        vbar.setRangeLimits (0.0, (double) juce::jmax (contentH, areaH()), juce::dontSendNotification);
-        vbar.setCurrentRange ((double) scrollY, (double) areaH(), juce::dontSendNotification);
-
+        scrollY = juce::jlimit (0, juce::jmax (0, contentH - areaH() + 60), scrollY);
         const double visible = juce::jmax (1, areaW()) / pps;
         const double total = juce::jmax (60.0, engine.lengthSeconds() + visible);
-        viewStart = juce::jlimit (0.0, juce::jmax (0.0, total - visible), viewStart);
-        hbar.setRangeLimits (0.0, total, juce::dontSendNotification);
-        hbar.setCurrentRange (viewStart, visible, juce::dontSendNotification);
-    }
-
-    void scrollBarMoved (juce::ScrollBar* bar, double start) override
-    {
-        if (bar == &hbar) viewStart = start;
-        else scrollY = (int) start;
-        placeHeaders();
-        repaint();
+        viewStart = juce::jlimit (0.0, juce::jmax (0.0, total - visible * 0.5), viewStart);
     }
 
     void reloadPoints()
@@ -510,8 +755,8 @@ private:
         juce::PopupMenu m;
         add (m, "Volume", { 0, 0, 0 }, "Volume");
         add (m, "Pan", { 1, 0, 0 }, "Pan");
-        for (int i = 0; i < Channel::numInserts; ++i)
-            if (auto& slot = c.inserts[i]; slot != nullptr && slot->plugin != nullptr)
+        for (int i = 0; i < (int) c.inserts.size(); ++i)
+            if (auto* slot = slotAt (c.inserts, i); slot != nullptr && slot->plugin != nullptr)
             {
                 juce::PopupMenu sub;
                 const auto& params = slot->plugin->getParameters();
@@ -669,7 +914,41 @@ private:
     void transposeDialog();
     void stretchDialog();
     void tempoDialog();
-    void showMenu (bool onClip, double cursor);
+    void showMenu (bool onClip, double cursor, int fadeZone = 0);
+    void fadeMenu (int side);                 // right-click on a fade: curve type, Speed Down / Up
+    int fadeZoneAt (const Row& r, const Clip& c, juce::Point<int> p) const; // 1 = in the fade-in, 2 = fade-out, 0 = neither
+    bool handleAt (const Row& r, const Clip& c, juce::Point<int> p, int& which) const;
+    void handleDrag (const juce::MouseEvent& e);
+    void repeatDialog();
+    void openMidiEditor (int id);
+
+public:
+    // a new drum track gets a one-bar pattern region at the start, opened in the step sequencer
+    void newDrumPattern (Channel& c)
+    {
+        if (auto* r = rowFor (&c)) newMidiRegion (*r, 0.0);
+    }
+
+    // the drum editor of the track's first MIDI region (made if there is none)
+    void openDrumEditor (Channel& c)
+    {
+        auto* r = rowFor (&c);
+        if (r == nullptr) return;
+        for (auto& clip : r->clips)
+            if (clip.midi != nullptr) { openMidiEditor (clip.id); return; }
+        newMidiRegion (*r, 0.0);
+    }
+
+private:
+    void newMidiRegion (Row& r, double at, bool open = true);
+    void quantizeMidi (double grid);
+    void silenceDialog();
+    void stripSilence (const SilenceView::Params& p);
+    void addMarker (double t, const juce::String& name = {});
+    void pickRegionColour (juce::Colour now);
+    void moveToTrack (Channel* target);
+    void trimToPlayhead (bool start);
+    void selectFollowing();
 
     // Event FX (EventFx.h): the window of one region's chain, and the badge on the region
     void openEventFx (int id);
@@ -683,10 +962,11 @@ private:
     void cutDrag (const juce::MouseEvent& e);
     void commitMove();
     void paintTracks (juce::Graphics& g);
-    void paintCut (juce::Graphics& g, const Clip& c, int top) const;
+    void paintCut (juce::Graphics& g, const Clip& c, int top, int trackH) const;
     void paintClip (juce::Graphics& g, const Channel& ch, const Clip& c, juce::Rectangle<int> rc,
                     juce::Rectangle<int> cb, bool sel, float alpha) const;
     void drawWave (juce::Graphics& g, const Clip& c, juce::Rectangle<int> rc, juce::Rectangle<int> cb, float alpha) const;
+    void drawNotes (juce::Graphics& g, const Clip& c, juce::Rectangle<int> rc, float alpha) const;
 
     void importAt (double at)
     {
@@ -784,19 +1064,57 @@ private:
         }
 
         g.setColour (theme::dim);
-        g.setFont (juce::Font (juce::FontOptions (11.0f)));
+        g.setFont (Fonts::regular (11.0f));
         g.drawText (r.laneName, box.getX() + 6, box.getY() + 1, 300, 14, juce::Justification::centredLeft, false);
         if (r.pts.empty())
             g.drawText ("Click to add points, Shift+drag to draw", box, juce::Justification::centred, false);
     }
 
+    // waveform overview: min / max of every 256 samples, made once per audio source, so zoomed-out drawing is cheap
+    struct Peaks { static constexpr int block = 256; std::vector<float> lo, hi; };
+    mutable std::map<const Source*, std::pair<std::weak_ptr<const Source>, std::shared_ptr<Peaks>>> peakCache;
+
+    const Peaks& peaksFor (const std::shared_ptr<const Source>& src) const
+    {
+        auto it = peakCache.find (src.get());
+        if (it != peakCache.end() && ! it->second.first.expired()) return *it->second.second;
+
+        for (auto i = peakCache.begin(); i != peakCache.end();) // sources that are gone
+            i = i->second.first.expired() ? peakCache.erase (i) : std::next (i);
+
+        auto p = std::make_shared<Peaks>();
+        const auto& a = src->audio;
+        const int len = a.getNumSamples(), blocks = (len + Peaks::block - 1) / Peaks::block;
+        p->lo.resize ((size_t) blocks);
+        p->hi.resize ((size_t) blocks);
+        const float* l = a.getReadPointer (0);
+        const float* r = a.getReadPointer (juce::jmin (1, a.getNumChannels() - 1));
+        for (int b = 0; b < blocks; ++b)
+        {
+            float lo = 0.0f, hi = 0.0f;
+            for (int i = b * Peaks::block, e = juce::jmin (len, i + Peaks::block); i < e; ++i)
+            {
+                lo = juce::jmin (lo, l[i], r[i]);
+                hi = juce::jmax (hi, l[i], r[i]);
+            }
+            p->lo[(size_t) b] = lo;
+            p->hi[(size_t) b] = hi;
+        }
+        peakCache[src.get()] = { src, p };
+        return *p;
+    }
+
     Engine& engine;
     Doc& doc;
-    juce::ScrollBar hbar, vbar;
     juce::Component headers; // clips the track headers; before rows so they die first
     juce::OwnedArray<Row> rows;
     Drag drag;
-    Tool tool = pointer;
+    Tool tool = pointer, shownTool = pointer;
+    int hover = 0, hoverShown = 0; // the region under the mouse: its handles are drawn
+    SilenceView::Params silenceParams;  // the last Strip Silence settings
+    std::unique_ptr<MidiEditorWindow> midiEditor; // piano roll / step sequencer of one MIDI region
+    juce::Point<int> menuScreenPos;
+    bool zoomDrag = false;
     double pps = 80.0, viewStart = 0.0;
     int snapDiv = 4, scrollY = 0, contentH = 0, lastPlayX = -1000;
     Channel* focus = nullptr;                          // the track that import and paste go to

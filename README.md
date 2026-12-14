@@ -2,7 +2,7 @@
 
 Windows için kişisel, miks odaklı DAW (C++ / JUCE).
 
-**Şu anki faz: 11**
+**Şu anki faz: 12** (aşağıda "Faz 12")
 - Proje: JSON (`.mixdesk`): kanallar, fader/pan, ses yolları, plug-in ve durumları, send/routing. **File**: New, Open, Open Recent, Save, Save As (Ctrl+N/O/S, Ctrl+Shift+S).
 - Bounce (Ctrl+E): offline WAV, 24-bit / 32-bit float, örnekleme hızı seçimi.
 - Kaydedilmemiş değişiklikte uyarı (plug-in penceresindeki değişiklikler dahil).
@@ -18,7 +18,7 @@ Windows için kişisel, miks odaklı DAW (C++ / JUCE).
 
 ## Görünüm turu
 
-Mixer, MixDesk'e özgü temayla çiziliyor (`src/Look.h`, renkler `src/Doc.h` içinde `theme`). `DeskLook` artık `Main.cpp`'de bağlı. Derleme ve görsel kontrol henüz yapılmadı.
+Grafit tema, mavi vurgu (`src/Look.h`, renkler `src/Doc.h` içinde `theme`), yazı tipi SF Pro (`src/Fonts.h`, exe'ye gömülü).
 
 ## Faz 7: motor ve kararlılık
 
@@ -55,8 +55,24 @@ Mixer, MixDesk'e özgü temayla çiziliyor (`src/Look.h`, renkler `src/Doc.h` i�
 - Region'da **FX** rozeti (çift tık pencereyi açar). Plug-in'ler yalnız region ve kuyruğu boyunca çalışır (kuyruk en çok 30 s); gecikme telafilidir.
 - Sınırlar: Event FX değişikliklerinde Undo yok. Post-Strip, region süresince kanalın o anki sinyalini işler (aynı izde üst üste binen Post region'lar sinyali katlar). Stop kuyruğu keser. Render ile yapılan Join, Event FX'i düşürür. Derleme ve görsel kontrol henüz yapılmadı.
 
+## Faz 12: arayüz yenilemesi, performans, MIDI
+
+- Program adı tek yerde: `CMakeLists.txt` (`APP_NAME`, `APP_VERSION`) → kodda `APP_NAME` (`src/AppInfo.h`), kurulumda da aynısı.
+- Yazı tipi: `referans/` (ya da `referans/fontlar/`) içindeki SF Pro dosyaları BinaryData olarak gömülü; ağırlıklar dosya adından, eksik ağırlık en yakına düşer. LCD ve sayaçlarda sabit genişlikli rakamlar.
+- Performans: plug-in'ler arka planda yüklenir; bypass ve çıkarma 20 ms crossfade (tık yok); insert/send sınırsız; mixer strip'leri yeniden kurulmaz, statik kısımlar önbellekte; dalga formu tepe önbelleği; sol altta Performans paneli (CPU, disk, RAM, gecikme).
+- Plug-in tarama: WaveShell gibi shell dosyaları 30 dk süreyle ve önce taranır, içindeki her plug-in ayrı listelenir. Slot menüsü: arama + üretici/plug-in sütunları (`src/PluginPicker.h`).
+- Arayüz: APP_NAME menüsü (Ayarlar, Hakkında, Başlangıç ekranı), ikonlu transport/araçlar, Tap Tempo'lu LCD (sağ tık: ölçü, snap), Tracks + Mixer bölünmüş görünüm, sağ tıkla kanal ekleme (Audio / Instrument / Davul / Aux / Bus), boş proje, iz başlığında ad/renk/yükseklik/otomasyon, Ctrl ile geçici kesme aracı, kısayollar ayarlanabilir (`src/Shortcuts.h`). Zoom: Ctrl+tekerlek, Alt+tekerlek (iz yüksekliği), cetvelde yukarı/aşağı sürükleme; kaydırma çubuğu yok.
+- Başlangıç ekranı (`src/StartPage.h`) ve Ayarlar penceresi (`src/Settings.h`: Ses, Genel, Klavye Kısayolları, Plug-in'ler, Görünüm).
+- Mixer: Logic tarzı strip, Alt+tekerlekle genişlik, kanal presetleri (`Belgeler/MixDesk/Kanal Presetleri`, `src/ChannelPreset.h`), plug-in pencere başlığında güç ikonu ve otomasyon düğmesi.
+- Region: gain ve fade tutamaçları, fade eğrisi menüsü (Linear, Exponential, S-Curve, Logaritmik, Speed Down/Tape Stop, Speed Up), Boşlukları Sil, Transpose knob'u, genişletilmiş menü (Repeat, İze taşı, Marker, kırpma).
+- Reverse Reverb: sade pencere, hızlanan/yavaşlayan ritmik gate, modal değil; VST3 penceresi üstte ve açık örnek render'da birebir kullanılır.
+- Event FX: "Strip'ten Önce" ve "Strip'ten Sonra" iki ayrı, sınırsız zincir; eski projeler okunur.
+- MIDI: Instrument kanalı (VST3 enstrüman, MIDI kanalı, MIDI klavye), MIDI region, Piyano Roll (`src/PianoRoll.h`), dahili Drum Rack + sample tarayıcı + 16 adım sequencer (`src/Midi.h`, `src/StepSeq.h`).
+- Self-test (`--selftest`) her parçanın sonucunu yazar: fonts, clips (strip silence, tape stop), engine (crossfade'li insert listesi, Event FX zincirleri, Drum Rack MIDI çalma), project (MIDI ve enstrüman kaydı), reverse (hızlanan gate).
+- Linux'ta derlenip self-test'ten geçti; Windows'ta (MSVC) derleme ve elle kontrol GitHub Actions ile yapılacak.
+
 ## Derleme
 
-GitHub Actions `build` iş akışı → `MixDesk-windows` artifact.
+GitHub Actions `build` iş akışı → iki artifact: `<APP_NAME>-<sürüm>-Setup` (Inno Setup kurulum sihirbazı: Başlat menüsü ve masaüstü kısayolu, kaldırma; `installer/setup.iss`) ve `<APP_NAME>-<sürüm>-portable` (tek exe). İkon yer tutucusu: `resources/icon.png` / `icon.ico`.
 
 Yerel: `cmake -B build -A x64 && cmake --build build --config Release`

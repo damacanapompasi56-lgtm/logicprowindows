@@ -1,0 +1,613 @@
+#pragma once
+#include "Shortcuts.h"
+#include "Look.h"
+
+// the program's own settings (not the project's): kept in prefs.xml next to the audio and plug-in settings
+struct Prefs
+{
+    Prefs() : file (appFile ("prefs.xml"), options()) {}
+
+    static juce::PropertiesFile::Options options()
+    {
+        juce::PropertiesFile::Options o;
+        o.storageFormat = juce::PropertiesFile::storeAsXML;
+        o.millisecondsBeforeSaving = 500;
+        return o;
+    }
+
+    bool startPage() const      { return file.getBoolValue ("startPage", true); }
+    int defaultSnap() const     { return file.getIntValue ("snap", 3); }     // 1 Off ... 6 1/32
+    int uiScale() const         { return file.getIntValue ("uiScale", 100); }
+    int stripWidth() const      { return file.getIntValue ("stripWidth", 84); }
+    int trackHeight() const     { return file.getIntValue ("trackHeight", 76); }
+    juce::String sig() const    { return file.getValue ("sig", "4/4"); }
+
+    void set (const juce::String& key, const juce::var& v) { file.setValue (key, v); file.saveIfNeeded(); }
+
+    juce::PropertiesFile file;
+};
+
+// a settings page with a title and rows "label | control"; pages lay themselves out with row()
+class SettingsPage : public juce::Component
+{
+public:
+    explicit SettingsPage (juce::String t) : title (std::move (t)) {}
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (theme::bg);
+        g.setColour (theme::text);
+        g.setFont (Fonts::semibold (17.0f));
+        g.drawText (title, 24, 16, getWidth() - 48, 26, juce::Justification::centredLeft);
+        for (auto& l : labels)
+        {
+            g.setColour (l.heading ? theme::dim : theme::text);
+            g.setFont (l.heading ? Fonts::semibold (10.5f) : Fonts::regular (13.0f));
+            g.drawText (l.heading ? upper (l.text) : l.text, l.area, juce::Justification::centredLeft, true);
+            if (l.heading)
+            {
+                g.setColour (theme::seam);
+                g.fillRect (l.area.getX(), l.area.getBottom() + 2, getWidth() - l.area.getX() - 24, 1);
+            }
+        }
+        for (auto& n : notes)
+        {
+            g.setColour (theme::dim);
+            g.setFont (Fonts::regular (11.5f));
+            g.drawFittedText (n.text, n.area, juce::Justification::topLeft, 3);
+        }
+    }
+
+protected:
+    struct Text { juce::Rectangle<int> area; juce::String text; bool heading = false; };
+
+    // layout helpers: call begin() in resized(), then heading() / row() / note() from top to bottom
+    juce::Rectangle<int> begin()
+    {
+        labels.clear();
+        notes.clear();
+        cursor = getLocalBounds().reduced (24, 0).withTrimmedTop (58);
+        return cursor;
+    }
+
+    void heading (const juce::String& text)
+    {
+        cursor.removeFromTop (10);
+        labels.push_back ({ cursor.removeFromTop (18), text, true });
+        cursor.removeFromTop (10);
+    }
+
+    // a labelled row; returns the area for the control(s)
+    juce::Rectangle<int> row (const juce::String& label, int h = 28)
+    {
+        auto r = cursor.removeFromTop (h);
+        cursor.removeFromTop (8);
+        labels.push_back ({ r.removeFromLeft (190), label, false });
+        return r;
+    }
+
+    void note (const juce::String& text, int h = 32)
+    {
+        auto r = cursor.removeFromTop (h);
+        notes.push_back ({ r.withTrimmedLeft (190), text, false });
+    }
+
+    juce::Rectangle<int> rest() const { return cursor; }
+
+    juce::String title;
+    juce::Rectangle<int> cursor;
+    std::vector<Text> labels, notes;
+};
+
+// Ses: driver type, devices, channels, sample rate, buffer (samples and ms), the driver's control panel, test tone
+class AudioPage : public SettingsPage, private juce::ChangeListener
+{
+public:
+    explicit AudioPage (juce::AudioDeviceManager& dm) : SettingsPage ("Ses"), devices (dm)
+    {
+        for (auto* c : { &typeBox, &outBox, &inBox, &rateBox, &bufferBox })
+        {
+            addAndMakeVisible (c);
+            c->setScrollWheelEnabled (false);
+        }
+        typeBox.onChange = [this]
+        {
+            const auto t = typeBox.getText();
+            if (t.isNotEmpty() && t != devices.getCurrentAudioDeviceType()) devices.setCurrentAudioDeviceType (t, true);
+            refresh();
+        };
+        outBox.onChange = [this] { apply ([this] (auto& s) { s.outputDeviceName = outBox.getText(); if (! separate()) s.inputDeviceName = s.outputDeviceName; }); };
+        inBox.onChange = [this] { apply ([this] (auto& s) { s.inputDeviceName = inBox.getSelectedId() == 1 ? juce::String() : inBox.getText(); }); };
+        rateBox.onChange = [this] { apply ([this] (auto& s) { s.sampleRate = rateBox.getText().getDoubleValue(); }); };
+        bufferBox.onChange = [this] { apply ([this] (auto& s) { s.bufferSize = bufferBox.getSelectedId(); }); };
+
+        panel.onClick = [this]
+        {
+            if (auto* d = devices.getCurrentAudioDevice(); d != nullptr && d->hasControlPanel())
+                if (d->showControlPanel()) devices.restartLastAudioDevice();
+            refresh();
+        };
+        test.onClick = [this] { devices.playTestSound(); };
+        addAndMakeVisible (panel);
+        addAndMakeVisible (test);
+        addAndMakeVisible (outs);
+        addAndMakeVisible (ins);
+        devices.addChangeListener (this);
+        refresh();
+    }
+
+    ~AudioPage() override { devices.removeChangeListener (this); }
+
+    void resized() override
+    {
+        begin();
+        heading (tr ("Sürücü ve aygıt"));
+        typeBox.setBounds (row (tr ("Ses sürücüsü")).removeFromLeft (300));
+        outBox.setBounds (row (tr ("Çıkış aygıtı")).removeFromLeft (360));
+        inBox.setBounds (row (tr ("Giriş aygıtı")).removeFromLeft (360));
+        auto p = row (tr ("Sürücü"));
+        panel.setBounds (p.removeFromLeft (190));
+        p.removeFromLeft (8);
+        test.setBounds (p.removeFromLeft (120));
+
+        heading (tr ("Format"));
+        rateBox.setBounds (row (tr ("Örnekleme hızı")).removeFromLeft (200));
+        bufferBox.setBounds (row (tr ("Buffer boyutu")).removeFromLeft (260));
+        note (latencyText(), 22);
+
+        heading (tr ("Kanallar"));
+        auto ch = rest().withTrimmedLeft (190).withHeight (juce::jmin (220, rest().getHeight() - 10));
+        outs.setBounds (ch.removeFromLeft (ch.getWidth() / 2 - 6));
+        ch.removeFromLeft (12);
+        ins.setBounds (ch);
+        labels.push_back ({ rest().withHeight (20), tr ("Çıkış / giriş kanalları"), false });
+    }
+
+private:
+    // a list of channel switches ("1", "2" ... with the device's names)
+    struct Channels : juce::Component
+    {
+        std::function<void (int, bool)> onToggle;
+        void set (const juce::StringArray& names, const juce::BigInteger& on, const juce::String& head)
+        {
+            heading = head;
+            boxes.clear();
+            for (int i = 0; i < names.size(); ++i)
+            {
+                auto* b = boxes.add (new juce::ToggleButton (juce::String (i + 1) + "  " + names[i]));
+                b->setToggleState (on[i], juce::dontSendNotification);
+                b->onClick = [this, i, b] { if (onToggle) onToggle (i, b->getToggleState()); };
+                addAndMakeVisible (b);
+            }
+            resized();
+        }
+        void paint (juce::Graphics& g) override
+        {
+            g.setColour (theme::well);
+            g.fillRoundedRectangle (getLocalBounds().toFloat(), 5.0f);
+            g.setColour (theme::dim);
+            g.setFont (Fonts::semibold (10.0f));
+            g.drawText (upper (heading), 10, 4, getWidth() - 20, 16, juce::Justification::centredLeft);
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced (8).withTrimmedTop (16);
+            for (auto* b : boxes) b->setBounds (r.removeFromTop (22));
+        }
+        juce::String heading;
+        juce::OwnedArray<juce::ToggleButton> boxes;
+    };
+
+    bool separate() const
+    {
+        auto* t = devices.getCurrentDeviceTypeObject();
+        return t != nullptr && t->hasSeparateInputsAndOutputs();
+    }
+
+    void apply (const std::function<void (juce::AudioDeviceManager::AudioDeviceSetup&)>& change)
+    {
+        if (updating) return;
+        auto s = devices.getAudioDeviceSetup();
+        change (s);
+        const auto error = devices.setAudioDeviceSetup (s, true);
+        if (error.isNotEmpty())
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Ses aygıtı"), error);
+        save();
+        refresh();
+    }
+
+    void save()
+    {
+        if (auto xml = devices.createStateXml())
+        {
+            appFile ("").createDirectory();
+            xml->writeTo (appFile ("audio.xml"));
+        }
+    }
+
+    juce::String latencyText() const
+    {
+        auto* d = devices.getCurrentAudioDevice();
+        if (d == nullptr) return tr ("Aygıt kapalı.");
+        const double rate = d->getCurrentSampleRate();
+        const int buf = d->getCurrentBufferSizeSamples();
+        return tr ("Buffer ") + juce::String (buf * 1000.0 / rate, 1) + tr (" ms  •  toplam gidiş-dönüş ")
+             + juce::String ((d->getInputLatencyInSamples() + d->getOutputLatencyInSamples()) * 1000.0 / rate, 1) + " ms";
+    }
+
+    void refresh()
+    {
+        const juce::ScopedValueSetter<bool> busy (updating, true);
+        typeBox.clear (juce::dontSendNotification);
+        int id = 1;
+        for (auto* t : devices.getAvailableDeviceTypes())
+            typeBox.addItem (t->getTypeName(), id++);
+        typeBox.setText (devices.getCurrentAudioDeviceType(), juce::dontSendNotification);
+
+        const auto setup = devices.getAudioDeviceSetup();
+        outBox.clear (juce::dontSendNotification);
+        inBox.clear (juce::dontSendNotification);
+        if (auto* t = devices.getCurrentDeviceTypeObject())
+        {
+            t->scanForDevices();
+            outBox.addItemList (t->getDeviceNames (false), 1);
+            inBox.addItem (tr ("(giriş yok)"), 1);
+            inBox.addItemList (t->getDeviceNames (true), 2);
+        }
+        outBox.setText (setup.outputDeviceName, juce::dontSendNotification);
+        if (setup.inputDeviceName.isEmpty()) inBox.setSelectedId (1, juce::dontSendNotification);
+        else inBox.setText (setup.inputDeviceName, juce::dontSendNotification);
+        inBox.setEnabled (separate());
+
+        rateBox.clear (juce::dontSendNotification);
+        bufferBox.clear (juce::dontSendNotification);
+        auto* d = devices.getCurrentAudioDevice();
+        panel.setEnabled (d != nullptr && d->hasControlPanel());
+        test.setEnabled (d != nullptr);
+        if (d != nullptr)
+        {
+            int rid = 1;
+            for (double r : d->getAvailableSampleRates())
+                rateBox.addItem (juce::String ((int) r) + " Hz", rid++);
+            rateBox.setText (juce::String ((int) d->getCurrentSampleRate()) + " Hz", juce::dontSendNotification);
+
+            const double rate = d->getCurrentSampleRate();
+            for (int b : d->getAvailableBufferSizes())
+                bufferBox.addItem (juce::String (b) + tr (" örnek  (") + juce::String (b * 1000.0 / rate, 1) + " ms)", b);
+            bufferBox.setSelectedId (d->getCurrentBufferSizeSamples(), juce::dontSendNotification);
+
+            outs.set (d->getOutputChannelNames(), d->getActiveOutputChannels(), tr ("Çıkış"));
+            ins.set (d->getInputChannelNames(), d->getActiveInputChannels(), tr ("Giriş"));
+            outs.onToggle = [this] (int i, bool on) { apply ([i, on] (auto& s) { s.useDefaultOutputChannels = false; s.outputChannels.setBit (i, on); }); };
+            ins.onToggle = [this] (int i, bool on) { apply ([i, on] (auto& s) { s.useDefaultInputChannels = false; s.inputChannels.setBit (i, on); }); };
+        }
+        resized();
+        repaint();
+    }
+
+    void changeListenerCallback (juce::ChangeBroadcaster*) override
+    {
+        if (! updating)
+            juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<AudioPage> (this)]
+            {
+                if (safe != nullptr) safe->refresh();
+            });
+    }
+
+    juce::AudioDeviceManager& devices;
+    juce::ComboBox typeBox, outBox, inBox, rateBox, bufferBox;
+    juce::TextButton panel { tr ("Sürücü kontrol paneli…") }, test { tr ("Test sesi") };
+    Channels outs, ins;
+    bool updating = false;
+};
+
+// Genel: start page, default snap and time signature
+class GeneralPage : public SettingsPage
+{
+public:
+    GeneralPage (Prefs& p, std::function<void()> changed) : SettingsPage ("Genel"), prefs (p), onChange (std::move (changed))
+    {
+        startPage.setButtonText (tr ("Açılışta başlangıç ekranını göster"));
+        startPage.setToggleState (prefs.startPage(), juce::dontSendNotification);
+        startPage.onClick = [this] { prefs.set ("startPage", startPage.getToggleState()); };
+        snap.addItemList ({ "Off", "Bar", "1/4", "1/8", "1/16", "1/32" }, 1);
+        snap.setSelectedId (prefs.defaultSnap(), juce::dontSendNotification);
+        snap.onChange = [this] { prefs.set ("snap", snap.getSelectedId()); if (onChange) onChange(); };
+        sig.addItemList ({ "2/4", "3/4", "4/4", "5/4", "6/8", "7/8", "12/8" }, 1);
+        sig.setText (prefs.sig(), juce::dontSendNotification);
+        sig.onChange = [this] { prefs.set ("sig", sig.getText()); };
+        for (auto* c : std::initializer_list<juce::Component*> { &startPage, &snap, &sig }) addAndMakeVisible (c);
+    }
+
+    void resized() override
+    {
+        begin();
+        heading (tr ("Açılış"));
+        startPage.setBounds (row (tr ("Başlangıç ekranı")).removeFromLeft (360));
+        heading (tr ("Yeni projeler"));
+        snap.setBounds (row (tr ("Varsayılan snap")).removeFromLeft (160));
+        sig.setBounds (row (tr ("Varsayılan ölçü")).removeFromLeft (160));
+        note (tr ("Ölçü ve snap, kontrol çubuğundaki LCD'ye sağ tıklayarak da değiştirilebilir."));
+    }
+
+private:
+    Prefs& prefs;
+    std::function<void()> onChange;
+    juce::ToggleButton startPage;
+    juce::ComboBox snap, sig;
+};
+
+// Klavye Kısayolları: every command with its key; click a key to set a new one (Esc cancels, Backspace clears)
+class ShortcutPage : public SettingsPage, private juce::ListBoxModel
+{
+public:
+    ShortcutPage (Shortcuts& s, std::function<void()> changed)
+        : SettingsPage (tr ("Klavye Kısayolları")), shortcuts (s), onChange (std::move (changed))
+    {
+        list.setModel (this);
+        list.setRowHeight (26);
+        list.setColour (juce::ListBox::backgroundColourId, theme::well);
+        addAndMakeVisible (list);
+        tempCut.addItemList ({ tr ("Yok"), "Ctrl", "Alt", "Shift" }, 1);
+        tempCut.setSelectedItemIndex (shortcuts.tempCutModifier, juce::dontSendNotification);
+        tempCut.onChange = [this] { shortcuts.tempCutModifier = tempCut.getSelectedItemIndex(); shortcuts.save(); if (onChange) onChange(); };
+        reset.onClick = [this] { shortcuts.reset(); tempCut.setSelectedItemIndex (shortcuts.tempCutModifier, juce::dontSendNotification); list.repaint(); if (onChange) onChange(); };
+        addAndMakeVisible (tempCut);
+        addAndMakeVisible (reset);
+        setWantsKeyboardFocus (true);
+    }
+
+    void resized() override
+    {
+        begin();
+        heading (tr ("Araçlar"));
+        tempCut.setBounds (row (tr ("Basılıyken geçici Kesme aracı")).removeFromLeft (160));
+        heading (tr ("Komutlar"));
+        auto r = rest().withTrimmedBottom (52);
+        list.setBounds (r);
+        reset.setBounds (juce::Rectangle<int> (r.getX(), r.getBottom() + 12, 170, 28));
+    }
+
+    bool keyPressed (const juce::KeyPress& k) override
+    {
+        if (capturing < 0) return false;
+        const int id = shortcuts.all()[(size_t) capturing].id;
+        if (k == juce::KeyPress::escapeKey) {}
+        else if (k == juce::KeyPress::backspaceKey) shortcuts.set (id, {});
+        else shortcuts.set (id, k);
+        capturing = -1;
+        list.repaint();
+        if (onChange) onChange();
+        return true;
+    }
+
+private:
+    int getNumRows() override { return (int) shortcuts.all().size(); }
+
+    void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected) override
+    {
+        if (row < 0 || row >= getNumRows()) return;
+        const auto& e = shortcuts.all()[(size_t) row];
+        if (selected || row == capturing)
+        {
+            g.setColour (theme::accent.withAlpha (row == capturing ? 0.35f : 0.18f));
+            g.fillRect (0, 0, w, h);
+        }
+        g.setColour (theme::text);
+        g.setFont (Fonts::regular (13.0f));
+        g.drawText (tr (e.name), 12, 0, w - 220, h, juce::Justification::centredLeft);
+        const auto key = row == capturing ? tr ("Bir tuşa basın…") : e.key.isValid() ? e.key.getTextDescriptionWithIcons() : tr ("—");
+        const juce::Rectangle<float> pill ((float) w - 200.0f, 3.0f, 186.0f, (float) h - 6.0f);
+        g.setColour (row == capturing ? theme::accent : theme::slot);
+        g.fillRoundedRectangle (pill, 4.0f);
+        g.setColour (juce::Colours::white);
+        g.setFont (Fonts::medium (12.0f));
+        g.drawText (key, pill, juce::Justification::centred);
+    }
+
+    void listBoxItemClicked (int row, const juce::MouseEvent&) override
+    {
+        capturing = row;
+        list.repaint();
+        grabKeyboardFocus();
+    }
+
+    Shortcuts& shortcuts;
+    std::function<void()> onChange;
+    juce::ListBox list;
+    juce::ComboBox tempCut;
+    juce::TextButton reset { tr ("Varsayılanlara dön") };
+    int capturing = -1;
+};
+
+// Plug-in'ler: VST3 folders, scanning (new / changed files, or everything), what was found
+class PluginPage : public SettingsPage, private juce::ListBoxModel, private juce::Timer
+{
+public:
+    explicit PluginPage (PluginLibrary& l) : SettingsPage ("Plug-in'ler"), library (l)
+    {
+        folders.setModel (this);
+        folders.setRowHeight (24);
+        addAndMakeVisible (folders);
+        add.onClick = [this] { library.addFolder(); };
+        remove.onClick = [this]
+        {
+            const int r = folders.getSelectedRow() - 1; // row 0 is the system folder
+            if (r >= 0 && r < library.getFolders().size()) library.removeFolder (library.getFolders()[r]);
+            folders.updateContent();
+        };
+        scan.onClick = [this] { library.scan (false); };
+        rescan.onClick = [this] { library.scan (true); };
+        for (auto* b : { &add, &remove, &scan, &rescan }) addAndMakeVisible (b);
+        addAndMakeVisible (bar);
+        startTimerHz (4);
+    }
+
+    void resized() override
+    {
+        begin();
+        heading (tr ("VST3 klasörleri"));
+        auto r = row (tr ("Taranan klasörler"), 120);
+        folders.setBounds (r);
+        auto b = row ({});
+        add.setBounds (b.removeFromLeft (140));
+        b.removeFromLeft (8);
+        remove.setBounds (b.removeFromLeft (140));
+        heading (tr ("Tarama"));
+        auto s = row (tr ("Plug-in'leri tara"));
+        scan.setBounds (s.removeFromLeft (200));
+        s.removeFromLeft (8);
+        rescan.setBounds (s.removeFromLeft (230));
+        bar.setBounds (row (tr ("Durum"), 22).removeFromLeft (460));
+        note (tr ("Shell plug-in'ler (ör. Waves WaveShell) yüzlerce plug-in barındırır; ilk taramaları birkaç dakika sürebilir. "
+                  "Her biri listede ayrı görünür. Çöken ya da yanıt vermeyen dosyalar atlanır; \"Tümünü yeniden tara\" onları tekrar dener."), 48);
+    }
+
+private:
+    int getNumRows() override { return library.getFolders().size() + 1; }
+
+    void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected) override
+    {
+        if (selected) { g.setColour (theme::accent.withAlpha (0.25f)); g.fillRect (0, 0, w, h); }
+        g.setColour (row == 0 ? theme::dim : theme::text);
+        g.setFont (Fonts::regular (12.5f));
+        g.drawText (row == 0 ? juce::String ("C:\\Program Files\\Common Files\\VST3  ") + tr ("(sistem)")
+                             : library.getFolders()[row - 1], 10, 0, w - 20, h, juce::Justification::centredLeft, true);
+    }
+
+    void timerCallback() override
+    {
+        progress = library.scanning() ? library.progress : 1.0;
+        bar.setTextToDisplay (library.scanning() ? tr ("Taranıyor: ") + library.scanStatus()
+                                                 : juce::String (library.list.getNumTypes()) + tr (" plug-in bulundu"));
+        folders.updateContent();
+    }
+
+    PluginLibrary& library;
+    juce::ListBox folders;
+    juce::TextButton add { tr ("Klasör ekle…") }, remove { tr ("Klasörü çıkar") },
+        scan { tr ("Yeni / değişenleri tara") }, rescan { tr ("Tümünü yeniden tara") };
+    double progress = 1.0;
+    juce::ProgressBar bar { progress };
+};
+
+// Görünüm: UI size, default strip width and track height
+class LookPage : public SettingsPage
+{
+public:
+    LookPage (Prefs& p, std::function<void()> changed) : SettingsPage (tr ("Görünüm")), prefs (p), onChange (std::move (changed))
+    {
+        scale.addItemList ({ "90%", "100%", "110%", "125%", "150%" }, 1);
+        scale.setText (juce::String (prefs.uiScale()) + "%", juce::dontSendNotification);
+        scale.onChange = [this]
+        {
+            const int v = scale.getText().getIntValue();
+            prefs.set ("uiScale", v);
+            juce::Desktop::getInstance().setGlobalScaleFactor ((float) v / 100.0f);
+        };
+        auto slider = [this] (juce::Slider& s, double lo, double hi, int v, const char* key)
+        {
+            s.setSliderStyle (juce::Slider::LinearBar);
+            s.setRange (lo, hi, 1.0);
+            s.setValue (v, juce::dontSendNotification);
+            s.setTextValueSuffix (" px");
+            s.onDragEnd = [this, &s, key] { prefs.set (key, (int) s.getValue()); if (onChange) onChange(); };
+            addAndMakeVisible (s);
+        };
+        slider (strip, 64, 160, prefs.stripWidth(), "stripWidth");
+        slider (track, 36, 200, prefs.trackHeight(), "trackHeight");
+        addAndMakeVisible (scale);
+    }
+
+    void resized() override
+    {
+        begin();
+        heading (tr ("Boyut"));
+        scale.setBounds (row (tr ("Arayüz ölçeği")).removeFromLeft (160));
+        strip.setBounds (row (tr ("Mixer strip genişliği")).removeFromLeft (260));
+        track.setBounds (row (tr ("Yeni iz yüksekliği")).removeFromLeft (260));
+        note (tr ("Strip genişliği mixer'da Alt+tekerlek, iz yüksekliği Tracks'te Alt+tekerlek ya da başlığın alt kenarı ile de değişir."));
+    }
+
+private:
+    Prefs& prefs;
+    std::function<void()> onChange;
+    juce::ComboBox scale;
+    juce::Slider strip, track;
+};
+
+// the Settings window: categories on the left, the page on the right
+class SettingsView : public juce::Component, private juce::ListBoxModel
+{
+public:
+    SettingsView (juce::AudioDeviceManager& dm, PluginLibrary& lib, Shortcuts& sc, Prefs& prefs, std::function<void()> changed)
+    {
+        pages.add (new AudioPage (dm));
+        pages.add (new GeneralPage (prefs, changed));
+        pages.add (new ShortcutPage (sc, changed));
+        pages.add (new PluginPage (lib));
+        pages.add (new LookPage (prefs, changed));
+        for (auto* p : pages) addChildComponent (p);
+        list.setModel (this);
+        list.setRowHeight (34);
+        list.setColour (juce::ListBox::backgroundColourId, theme::panel);
+        addAndMakeVisible (list);
+        list.selectRow (0);
+        setSize (860, 600);
+    }
+
+    void show (int page) { list.selectRow (juce::jlimit (0, pages.size() - 1, page)); }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (theme::panel);
+        g.setColour (theme::seam);
+        g.fillRect (sideW - 1, 0, 1, getHeight());
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        list.setBounds (r.removeFromLeft (sideW).reduced (0, 12));
+        for (auto* p : pages) p->setBounds (r);
+    }
+
+private:
+    static constexpr int sideW = 200;
+
+    int getNumRows() override { return pages.size(); }
+
+    void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected) override
+    {
+        static const char* names[] { "Ses", "Genel", "Klavye Kısayolları", "Plug-in'ler", "Görünüm" };
+        if (selected)
+        {
+            g.setColour (theme::accent);
+            g.fillRoundedRectangle (juce::Rectangle<float> (8.0f, 2.0f, (float) w - 16.0f, (float) h - 4.0f), 5.0f);
+        }
+        g.setColour (selected ? juce::Colours::white : theme::text);
+        g.setFont (selected ? Fonts::medium (13.5f) : Fonts::regular (13.5f));
+        g.drawText (tr (names[juce::jlimit (0, 4, row)]), 22, 0, w - 30, h, juce::Justification::centredLeft);
+    }
+
+    void selectedRowsChanged (int row) override
+    {
+        for (int i = 0; i < pages.size(); ++i) pages[i]->setVisible (i == row);
+    }
+
+    juce::ListBox list;
+    juce::OwnedArray<SettingsPage> pages;
+};
+
+struct SettingsWindow : juce::DocumentWindow
+{
+    explicit SettingsWindow (SettingsView* view) : DocumentWindow (tr ("Ayarlar"), theme::panel, closeButton)
+    {
+        setUsingNativeTitleBar (true);
+        setContentOwned (view, true);
+        setResizable (true, false);
+        setResizeLimits (760, 520, 1400, 1000);
+        centreWithSize (getWidth(), getHeight());
+    }
+    void closeButtonPressed() override { setVisible (false); }
+};

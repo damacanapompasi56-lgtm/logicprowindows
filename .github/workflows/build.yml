@@ -8,22 +8,63 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -B build -A x64
-      - run: cmake --build build --config Release --parallel
-      - name: Engine self-test
+
+      # the program's name and version are set once, in CMakeLists.txt
+      - name: App name and version
+        id: app
         shell: pwsh
         run: |
-          $p = Start-Process build/MixDesk_artefacts/Release/MixDesk.exe -ArgumentList --selftest -PassThru -Wait
+          $c = Get-Content CMakeLists.txt -Raw
+          $name = [regex]::Match($c, 'set\(APP_NAME "([^"]+)"\)').Groups[1].Value
+          $ver = [regex]::Match($c, 'set\(APP_VERSION "([^"]+)"\)').Groups[1].Value
+          if (-not $name -or -not $ver) { Write-Error "APP_NAME / APP_VERSION not found in CMakeLists.txt"; exit 1 }
+          "name=$name" >> $env:GITHUB_OUTPUT
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "exe=build/${name}_artefacts/Release/${name}.exe" >> $env:GITHUB_OUTPUT
+          "dir=build/${name}_artefacts/Release" >> $env:GITHUB_OUTPUT
+
+      - run: cmake -B build -A x64
+      - run: cmake --build build --config Release --parallel
+
+      - name: Self-test
+        shell: pwsh
+        run: |
+          $p = Start-Process "${{ steps.app.outputs.exe }}" -ArgumentList --selftest -PassThru -Wait -RedirectStandardOutput selftest.txt
+          Get-Content selftest.txt
           if ($p.ExitCode -ne 0) { exit 1 }
+
       - name: Smoke test (window stays open)
         shell: pwsh
         run: |
-          $p = Start-Process build/MixDesk_artefacts/Release/MixDesk.exe -PassThru
+          $p = Start-Process "${{ steps.app.outputs.exe }}" -PassThru
           Start-Sleep 5
           if ($p.HasExited) { exit 1 }
           Stop-Process $p
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build the installer (Setup.exe)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = (Get-Command ISCC.exe -ErrorAction Stop).Source }
+          $dir = (Resolve-Path "${{ steps.app.outputs.dir }}").Path
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & $iscc "/DAppName=${{ steps.app.outputs.name }}" "/DAppVersion=${{ steps.app.outputs.version }}" `
+                  "/DExeDir=$dir" "/DIconFile=$pwd\resources\icon.ico" "/DOutDir=$pwd\dist" installer\setup.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem dist
+
       - uses: actions/upload-artifact@v4
         with:
-          name: MixDesk-windows
-          path: build/MixDesk_artefacts/Release/MixDesk.exe
+          name: ${{ steps.app.outputs.name }}-${{ steps.app.outputs.version }}-Setup
+          path: dist/*.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.app.outputs.name }}-${{ steps.app.outputs.version }}-portable
+          path: ${{ steps.app.outputs.exe }}
           if-no-files-found: error
