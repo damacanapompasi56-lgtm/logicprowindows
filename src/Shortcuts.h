@@ -8,7 +8,7 @@ enum Cmd
     cmdNew = 1, cmdOpen, cmdSave, cmdSaveAs, cmdBounce, cmdQuit, cmdUndo, cmdRedo, cmdImport, cmdPlay, cmdRecord,
     cmdToggleMixer, cmdToggleTracks, cmdToolSelect, cmdToolCut, cmdTap, cmdMetronome, cmdSettings, cmdHome,
     cmdSplit, cmdJoin, cmdMuteRegion, cmdLoopRegion, cmdDelete, cmdSelectAll, cmdCopy, cmdPaste, cmdDuplicate,
-    cmdStartPage, cmdAbout, cmdRepeat, cmdMarker,
+    cmdStartPage, cmdAbout, cmdRepeat, cmdMarker, cmdCycle,
     numCmds
 };
 
@@ -29,7 +29,7 @@ public:
         return {
             { cmdNew, "Yeni proje", K ('n', cmd, 0) }, { cmdOpen, u8"Proje aç", K ('o', cmd, 0) },
             { cmdSave, "Kaydet", K ('s', cmd, 0) }, { cmdSaveAs, u8"Farklı kaydet", K ('s', cmd | shift, 0) },
-            { cmdImport, u8"Ses içe aktar", K ('i', cmd, 0) }, { cmdBounce, "Bounce", K ('e', cmd, 0) },
+            { cmdImport, u8"Ses içe aktar", K ('i', cmd, 0) }, { cmdBounce, "Export", K ('e', cmd, 0) },
             { cmdUndo, "Geri al", K ('z', cmd, 0) }, { cmdRedo, "Yinele", K ('y', cmd, 0) },
             { cmdPlay, u8"Çal / Durdur", K (' ', 0, 0) }, { cmdRecord, "Kaydet (record)", K ('r', 0, 0) },
             { cmdHome, u8"Başa dön", K (K::homeKey, 0, 0) },
@@ -41,6 +41,7 @@ public:
             { cmdSplit, u8"Böl (playhead)", K ('s', 0, 0) }, { cmdJoin, u8"Birleştir", K ('j', 0, 0) },
             { cmdMuteRegion, "Region sessiz", K ('m', 0, 0) }, { cmdLoopRegion, "Region loop", K ('l', 0, 0) },
             { cmdRepeat, "Region tekrarla", K ('r', cmd, 0) }, { cmdMarker, "Marker ekle", K ('m', cmd | shift, 0) },
+            { cmdCycle, u8"Cycle aç / kapat", K ('c', shift, 0) },
             { cmdDelete, "Sil", K (K::deleteKey, 0, 0) }, { cmdSelectAll, u8"Tümünü seç", K ('a', cmd, 0) },
             { cmdCopy, "Kopyala", K ('c', cmd, 0) }, { cmdPaste, u8"Yapıştır", K ('v', cmd, 0) },
             { cmdDuplicate, u8"Çoğalt", K ('d', cmd, 0) } };

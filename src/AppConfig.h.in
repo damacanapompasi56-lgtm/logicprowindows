@@ -1,0 +1,5 @@
+#pragma once
+// written by CMake from CMakeLists.txt (APP_NAME, APP_VERSION) — do not edit
+#define APP_NAME_STR "@APP_NAME@"
+#define APP_VERSION_STR "@APP_VERSION@"
+#define APP_DIR_STR "@APP_FILE_NAME@"

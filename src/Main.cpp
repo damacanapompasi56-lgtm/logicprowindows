@@ -1,4 +1,5 @@
 #include "Mixer.h"
+#include "BeatTests.h"
 
 class App : public juce::JUCEApplication
 {
@@ -17,6 +18,25 @@ public:
             return;
         }
 
+        if (sandbox::isWorkerCommandLine (commandLine)) // one sandboxed plug-in (Ayarlar > Plug-in'ler > korumalı mod)
+        {
+            crash::start (tr ("korumalı plug-in işlemi"));
+            worker = std::make_unique<sandbox::Worker>();
+            if (! worker->initialiseFromCommandLine (commandLine, sandbox::uid, 15000))
+                std::_Exit (0);
+            return;
+        }
+
+        // every crash from here on goes into %APPDATA%/<APP_NAME>/crash.log with its stack trace and the last steps
+        crash::start ("ana program");
+        crash::setThreadRole ("arayüz");
+        crash::note ("Program başladı");
+        if (commandLine.contains ("--crashtest")) // checks that the crash report is written
+        {
+            crash::note ("--crashtest: bilerek çökertiliyor");
+            crash::crashNow();
+        }
+
         if (commandLine.contains ("--selftest"))
         {
             bool all = true;
@@ -30,12 +50,22 @@ public:
             run ("engine", engineSelfTest());
             run ("project", projectSelfTest());
             run ("reverse", revSelfTest());
+            run ("analysis", analysis::selfTest());
+            run ("beat", BeatTest::run());
+            run ("voice", voice::selfTest());
+            run ("export", exportSelfTest());
+            if (const auto vst = juce::SystemStats::getEnvironmentVariable ("MS_TEST_VST3", {}); vst.isNotEmpty())
+            {
+                run ("sandbox", sandbox::selfTest (vst));
+                run ("engine-sb", engineSandboxTest (vst));
+            }
             std::fflush (stdout);
             setApplicationReturnValue (all ? 0 : 1);
             quit();
             return;
         }
 
+        lang::english() = Prefs().english(); // Ayarlar > Genel > Dil (English after a restart)
         look = std::make_unique<DeskLook>(); // after JUCE is up, before any component
         juce::LookAndFeel::setDefaultLookAndFeel (look.get());
         window = std::make_unique<Window>();
@@ -49,7 +79,9 @@ public:
 
     void shutdown() override
     {
+        crash::note ("Program kapanıyor");
         window.reset();
+        Toasts::shutdown();
         juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
         look.reset();
         Fonts::shutdown();
@@ -61,6 +93,8 @@ private:
         Window() : DocumentWindow (APP_NAME, theme::bg, allButtons)
         {
             setUsingNativeTitleBar (true);
+            if (const auto& logo = DeskLook::logoImage(); logo.isValid())
+                setIcon (logo.rescaled (256, 256, juce::Graphics::highResamplingQuality)); // title bar / taskbar where the system takes it from the window
             mixer = new Mixer();
             setContentOwned (mixer, true);
             setMenuBar (mixer);
@@ -77,6 +111,7 @@ private:
         Mixer* mixer = nullptr;
     };
 
+    std::unique_ptr<sandbox::Worker> worker; // only in a sandbox process
     std::unique_ptr<DeskLook> look; // before window: outlives it
     std::unique_ptr<Window> window;
 };

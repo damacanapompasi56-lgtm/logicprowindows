@@ -1,8 +1,9 @@
 #pragma once
 #include "Settings.h"
 
-// the start page (Studio One style): New Project, Open, templates on the left, recent projects with a small preview of
-// their tracks and their date on the right, the audio device at the bottom. picking anything opens the main view
+// the start page: on the left the logo and the program's name, in the middle two large cards (Yeni Proje, Proje Aç)
+// with the choice of an empty project or a Beat project, on the right the recent projects (a small picture of their
+// tracks, the name and the date; a click opens one), the version at the bottom. picking anything opens the main view
 class StartPage : public juce::Component
 {
 public:
@@ -12,16 +13,8 @@ public:
 
     StartPage (juce::RecentlyOpenedFilesList& r, juce::AudioDeviceManager& d) : recent (r), devices (d)
     {
-        newBtn.onClick = [this] { if (onNew) onNew (selectedTemplate()); };
-        openBtn.onClick = [this] { if (onOpen) onOpen(); };
-        settingsBtn.onClick = [this] { if (onSettings) onSettings(); };
-        newBtn.setColour (juce::TextButton::buttonColourId, theme::accent);
-        for (auto* b : { &newBtn, &openBtn, &settingsBtn })
-        {
-            b->setWantsKeyboardFocus (false);
-            addAndMakeVisible (b);
-        }
         setWantsKeyboardFocus (false);
+        setRepaintsOnMouseActivity (true);
         refresh();
     }
 
@@ -43,97 +36,114 @@ public:
 
     void paint (juce::Graphics& g) override
     {
-        g.fillAll (theme::bg);
-        const auto r = getLocalBounds();
+        const auto r = getLocalBounds().toFloat();
+        const auto mouse = getMouseXYRelative();
 
-        // side panel
-        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff2a2f36), 0.0f, 0.0f, juce::Colour (0xff20242a), 0.0f,
-                                                 (float) getHeight(), false));
-        g.fillRect (side);
-        g.setColour (theme::seam);
-        g.fillRect (side.getRight() - 1, 0, 1, getHeight());
+        // background: graphite with a soft light from the upper left
+        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff23272e), 0.0f, 0.0f, juce::Colour (0xff15171b), 0.0f, r.getHeight(), false));
+        g.fillAll();
+        g.setGradientFill (juce::ColourGradient (juce::Colour (0x223d7fd0), r.getWidth() * 0.18f, r.getHeight() * 0.2f,
+                                                 juce::Colours::transparentBlack, r.getWidth() * 0.6f, r.getHeight() * 0.9f, true));
+        g.fillAll();
 
-        // logo and name
-        DeskLook::drawLogo (g, juce::Rectangle<float> (32.0f, 36.0f, 40.0f, 40.0f));
+        // left: logo, name, tagline; audio status and settings at the bottom
+        DeskLook::drawLogo (g, logoArea.toFloat());
         g.setColour (theme::text);
-        g.setFont (Fonts::semibold (24.0f));
-        g.drawText (APP_NAME, 84, 34, 260, 28, juce::Justification::centredLeft);
+        g.setFont (Fonts::semibold (26.0f));
+        g.drawText (APP_NAME, brand.getX(), logoArea.getBottom() + 18, brand.getWidth(), 34, juce::Justification::centred);
         g.setColour (theme::dim);
-        g.setFont (Fonts::regular (12.0f));
-        g.drawText (tr ("Sürüm ") + APP_VERSION, 84, 60, 260, 18, juce::Justification::centredLeft);
+        g.setFont (Fonts::regular (13.0f));
+        g.drawText (tr ("Kayıt  ·  Düzenleme  ·  Miks"), brand.getX(), logoArea.getBottom() + 54, brand.getWidth(), 20, juce::Justification::centred);
 
-        // templates
+        auto* dev = devices.getCurrentAudioDevice();
+        const auto status = dev == nullptr ? tr ("Ses aygıtı açık değil")
+                                           : dev->getName() + tr ("  ·  ") + juce::String (dev->getCurrentSampleRate() / 1000.0, 1)
+                                                 + tr (" kHz  ·  ") + juce::String (dev->getCurrentBufferSizeSamples()) + tr (" örnek");
+        g.setFont (Fonts::regular (11.5f));
+        g.drawFittedText (status, brand.getX(), settingsLink.getY() - 26, brand.getWidth(), 18, juce::Justification::centred, 1);
+        const bool overSettings = settingsLink.contains (mouse);
+        DeskLook::drawGlass (g, settingsLink.toFloat(), 6.0f);
+        if (overSettings) { g.setColour (juce::Colours::white.withAlpha (0.06f)); g.fillRoundedRectangle (settingsLink.toFloat().reduced (1.0f), 5.0f); }
+        g.setColour (theme::text);
+        g.setFont (Fonts::medium (12.5f));
+        g.drawText (tr ("Ses ve ayarlar…"), settingsLink, juce::Justification::centred);
+
+        // middle: the two cards and the template choice
+        paintCard (g, newCard, tr ("Yeni Proje"), tr (templates[chosenTemplate].detail), true, newCard.contains (mouse));
+        paintCard (g, openCard, tr ("Proje Aç"), tr ("Bilgisayardaki bir projeyi seç"), false, openCard.contains (mouse));
         g.setColour (theme::dim);
         g.setFont (Fonts::semibold (10.5f));
-        g.drawText (tr ("ŞABLON"), templateArea.getX(), templateArea.getY() - 22, 200, 16, juce::Justification::centredLeft);
+        g.drawText (tr ("YENİ PROJE TÜRÜ"), pills.getX(), pills.getY() - 22, pills.getWidth(), 16, juce::Justification::centredLeft);
         for (int i = 0; i < numTemplates; ++i)
         {
-            const auto t = templateRect (i).toFloat();
-            const bool on = i == chosenTemplate, over = t.contains (getMouseXYRelative().toFloat());
-            g.setColour (on ? theme::accent.withAlpha (0.22f) : over ? juce::Colours::white.withAlpha (0.05f) : juce::Colours::transparentBlack);
-            g.fillRoundedRectangle (t, 6.0f);
-            if (on)
-            {
-                g.setColour (theme::accent);
-                g.drawRoundedRectangle (t.reduced (0.5f), 6.0f, 1.0f);
-            }
-            g.setColour (theme::text);
-            g.setFont (on ? Fonts::medium (13.5f) : Fonts::regular (13.5f));
-            g.drawText (tr (templates[i].name), t.reduced (12.0f, 0.0f).withTrimmedBottom (t.getHeight() * 0.45f), juce::Justification::bottomLeft);
-            g.setColour (theme::dim);
-            g.setFont (Fonts::regular (11.5f));
-            g.drawText (tr (templates[i].detail), t.reduced (12.0f, 0.0f).withTrimmedTop (t.getHeight() * 0.55f), juce::Justification::topLeft);
+            const auto p = pillRect (i).toFloat();
+            const bool on = i == chosenTemplate, over = p.contains (mouse.toFloat());
+            g.setColour (on ? theme::accent.withAlpha (0.9f) : juce::Colours::white.withAlpha (over ? 0.10f : 0.05f));
+            g.fillRoundedRectangle (p, p.getHeight() * 0.5f);
+            g.setColour (on ? juce::Colours::white.withAlpha (0.25f) : juce::Colours::white.withAlpha (0.08f));
+            g.drawRoundedRectangle (p.reduced (0.5f), p.getHeight() * 0.5f, 1.0f);
+            g.setColour (on ? juce::Colours::white : theme::text);
+            g.setFont (on ? Fonts::medium (12.5f) : Fonts::regular (12.5f));
+            g.drawText (tr (templates[i].name), p, juce::Justification::centred);
         }
 
-        // recent projects
+        // right: recent projects
+        DeskLook::drawGlass (g, listPanel.toFloat(), 10.0f);
         g.setColour (theme::text);
-        g.setFont (Fonts::semibold (17.0f));
-        g.drawText (tr ("Son projeler"), list.getX(), 34, 300, 26, juce::Justification::centredLeft);
+        g.setFont (Fonts::semibold (15.0f));
+        g.drawText (tr ("Son projeler"), list.getX(), listPanel.getY() + 14, list.getWidth(), 22, juce::Justification::centredLeft);
         if (items.empty())
         {
             g.setColour (theme::dim);
-            g.setFont (Fonts::regular (13.0f));
-            g.drawText (tr ("Henüz proje yok. Soldan yeni bir proje başlatın."), list.withHeight (60), juce::Justification::centredLeft);
+            g.setFont (Fonts::regular (12.5f));
+            g.drawFittedText (tr ("Henüz proje yok. Ortadaki \"Yeni Proje\" ile başlayın."), list.withHeight (40),
+                              juce::Justification::centredLeft, 2);
         }
         for (int i = 0; i < (int) items.size(); ++i)
         {
             const auto row = rowRect (i);
             if (row.getBottom() > list.getBottom()) break;
-            paintItem (g, items[(size_t) i], row, row.contains (getMouseXYRelative()));
+            paintItem (g, items[(size_t) i], row, row.contains (mouse));
         }
 
-        // audio status
-        g.setColour (theme::dim);
-        g.setFont (Fonts::regular (11.5f));
-        auto* dev = devices.getCurrentAudioDevice();
-        const auto status = dev == nullptr ? tr ("Ses aygıtı açık değil")
-                                           : dev->getTypeName() + tr ("  •  ") + dev->getName() + tr ("  •  ")
-                                                 + juce::String (dev->getCurrentSampleRate() / 1000.0, 1) + tr (" kHz  •  ")
-                                                 + juce::String (dev->getCurrentBufferSizeSamples()) + tr (" örnek");
-        g.drawText (status, side.getX() + 32, r.getBottom() - 74, side.getWidth() - 48, 18, juce::Justification::centredLeft, true);
+        // bottom: version
+        g.setColour (theme::dim.withAlpha (0.8f));
+        g.setFont (Fonts::regular (11.0f));
+        g.drawText (APP_NAME + tr ("  ·  sürüm ") + APP_VERSION, getLocalBounds().removeFromBottom (30), juce::Justification::centred);
     }
 
     void resized() override
     {
-        auto r = getLocalBounds();
-        side = r.removeFromLeft (juce::jmin (360, getWidth() / 3));
-        auto s = side.reduced (32, 0).withTrimmedTop (104);
-        newBtn.setBounds (s.removeFromTop (38));
-        s.removeFromTop (10);
-        openBtn.setBounds (s.removeFromTop (34));
-        s.removeFromTop (40);
-        templateArea = s.removeFromTop (numTemplates * 58);
-        settingsBtn.setBounds (side.getX() + 32, getHeight() - 50, 150, 30);
-        list = r.reduced (40, 0).withTrimmedTop (74).withTrimmedBottom (30);
-    }
+        auto r = getLocalBounds().reduced (32, 28).withTrimmedBottom (20);
+        brand = r.removeFromLeft (juce::jlimit (220, 300, getWidth() / 5));
+        const int logo = juce::jmin (136, brand.getWidth() - 40);
+        logoArea = brand.withHeight (logo).withSizeKeepingCentre (logo, logo).withY (brand.getY() + juce::jmax (20, brand.getHeight() / 6));
+        settingsLink = brand.removeFromBottom (34).withSizeKeepingCentre (juce::jmin (190, brand.getWidth()), 32);
+        r.removeFromLeft (28);
 
-    void mouseMove (const juce::MouseEvent&) override { repaint(); }
-    void mouseExit (const juce::MouseEvent&) override { repaint(); }
+        listPanel = r.removeFromRight (juce::jlimit (300, 460, getWidth() / 3));
+        list = listPanel.reduced (16, 0).withTrimmedTop (48).withTrimmedBottom (12);
+        r.removeFromRight (28);
+
+        // the cards, centred in what is left
+        const int cardW = juce::jmin (360, r.getWidth()), cardH = 132;
+        auto mid = r.withSizeKeepingCentre (cardW, cardH * 2 + 16 + 78);
+        newCard = mid.removeFromTop (cardH);
+        mid.removeFromTop (38);
+        pills = mid.removeFromTop (30);
+        mid.removeFromTop (26);
+        openCard = mid.removeFromTop (cardH);
+    }
 
     void mouseUp (const juce::MouseEvent& e) override
     {
+        const auto p = e.getPosition();
+        if (e.mods.isPopupMenu()) return;
+        if (newCard.contains (p)) { if (onNew) onNew (selectedTemplate()); return; }
+        if (openCard.contains (p)) { if (onOpen) onOpen(); return; }
+        if (settingsLink.contains (p)) { if (onSettings) onSettings(); return; }
         for (int i = 0; i < numTemplates; ++i)
-            if (templateRect (i).contains (e.getPosition()))
+            if (pillRect (i).contains (p))
             {
                 if (chosenTemplate == i && e.getNumberOfClicks() > 1 && onNew) onNew (selectedTemplate());
                 chosenTemplate = i;
@@ -141,17 +151,20 @@ public:
                 return;
             }
         for (int i = 0; i < (int) items.size(); ++i)
-            if (rowRect (i).contains (e.getPosition()) && onRecent)
+            if (rowRect (i).contains (p) && rowRect (i).getBottom() <= list.getBottom() && onRecent)
             {
                 onRecent (items[(size_t) i].file);
                 return;
             }
     }
 
-    void mouseDoubleClick (const juce::MouseEvent& e) override
+    void mouseMove (const juce::MouseEvent& e) override
     {
-        for (int i = 0; i < numTemplates; ++i)
-            if (templateRect (i).contains (e.getPosition()) && onNew) { chosenTemplate = i; onNew (selectedTemplate()); return; }
+        const auto p = e.getPosition();
+        bool hand = newCard.contains (p) || openCard.contains (p) || settingsLink.contains (p);
+        for (int i = 0; i < numTemplates && ! hand; ++i) hand = pillRect (i).contains (p);
+        for (int i = 0; i < (int) items.size() && ! hand; ++i) hand = rowRect (i).contains (p) && rowRect (i).getBottom() <= list.getBottom();
+        setMouseCursor (hand ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
     }
 
 private:
@@ -166,18 +179,71 @@ private:
     };
 
     struct Template { const char* id; const char* name; const char* detail; };
-    static constexpr int numTemplates = 5;
+    static constexpr int numTemplates = 2;
     static constexpr Template templates[numTemplates] {
-        { "", "Boş proje", "Hiç kanal yok" },
-        { "vocal", "Vokal kayıt", "2 vokal, beat, Reverb ve Delay aux" },
-        { "mix", "Miks", "8 audio kanal, Reverb ve Delay aux" },
-        { "beat", "Beat", "Davul, bas, klavye (instrument) ve vokal" },
-        { "record", "Kayıt (4 iz)", "4 audio iz, ilki kayda hazır" } };
+        { "", "Boş proje", "Hiç kanal olmadan, sıfırdan başla" },
+        { "beat", "Beat", "Davul (step sequencer), bas ve klavye kanallarıyla" } };
 
     juce::String selectedTemplate() const { return templates[chosenTemplate].id; }
-
-    juce::Rectangle<int> templateRect (int i) const { return templateArea.withHeight (52).translated (0, i * 58); }
+    juce::Rectangle<int> pillRect (int i) const { const int w = (pills.getWidth() - 10) / numTemplates; return pills.withWidth (w).translated (i * (w + 10), 0); }
     juce::Rectangle<int> rowRect (int i) const { return list.withHeight (64).translated (0, i * 70); }
+
+    // a large card: an icon tile on the left, the title and a line below it; the new-project card is blue
+    static void paintCard (juce::Graphics& g, juce::Rectangle<int> area, const juce::String& title, const juce::String& detail,
+                           bool primary, bool over)
+    {
+        const auto r = area.toFloat();
+        juce::DropShadow (juce::Colours::black.withAlpha (0.45f), 18, { 0, 6 }).drawForRectangle (g, area.reduced (4));
+        if (primary)
+        {
+            const auto c = theme::accent.brighter (over ? 0.12f : 0.0f);
+            g.setGradientFill (juce::ColourGradient (c.brighter (0.18f), 0.0f, r.getY(), c.darker (0.25f), 0.0f, r.getBottom(), false));
+            g.fillRoundedRectangle (r, 12.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.25f));
+            g.drawHorizontalLine (juce::roundToInt (r.getY() + 1.0f), r.getX() + 12.0f, r.getRight() - 12.0f);
+            g.setColour (juce::Colours::black.withAlpha (0.4f));
+            g.drawRoundedRectangle (r.reduced (0.5f), 12.0f, 1.0f);
+        }
+        else
+        {
+            DeskLook::drawGlass (g, r, 12.0f);
+            if (over) { g.setColour (juce::Colours::white.withAlpha (0.05f)); g.fillRoundedRectangle (r.reduced (1.0f), 11.0f); }
+        }
+
+        // icon: a plus, or a folder
+        auto tile = r.reduced (22.0f).removeFromLeft (56.0f).withSizeKeepingCentre (56.0f, 56.0f);
+        g.setColour (juce::Colours::white.withAlpha (primary ? 0.18f : 0.07f));
+        g.fillRoundedRectangle (tile, 12.0f);
+        g.setColour (juce::Colours::white.withAlpha (0.95f));
+        juce::Path icon;
+        const auto c = tile.getCentre();
+        if (primary)
+        {
+            icon.startNewSubPath (c.x - 11.0f, c.y); icon.lineTo (c.x + 11.0f, c.y);
+            icon.startNewSubPath (c.x, c.y - 11.0f); icon.lineTo (c.x, c.y + 11.0f);
+        }
+        else
+        {
+            const juce::Rectangle<float> f (c.x - 14.0f, c.y - 10.0f, 28.0f, 21.0f);
+            icon.startNewSubPath (f.getX(), f.getY() + 3.0f);
+            icon.lineTo (f.getX(), f.getBottom());
+            icon.lineTo (f.getRight(), f.getBottom());
+            icon.lineTo (f.getRight(), f.getY() + 6.0f);
+            icon.lineTo (f.getX() + 13.0f, f.getY() + 6.0f);
+            icon.lineTo (f.getX() + 10.0f, f.getY());
+            icon.lineTo (f.getX() + 2.0f, f.getY());
+            icon.closeSubPath();
+        }
+        g.strokePath (icon, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+        auto text = r.reduced (22.0f).withTrimmedLeft (74.0f);
+        g.setColour (juce::Colours::white);
+        g.setFont (Fonts::semibold (19.0f));
+        g.drawText (title, text.removeFromTop (text.getHeight() * 0.5f), juce::Justification::bottomLeft);
+        g.setColour (juce::Colours::white.withAlpha (primary ? 0.8f : 0.55f));
+        g.setFont (Fonts::regular (12.5f));
+        g.drawFittedText (detail, text.toNearestInt().withTrimmedTop (4), juce::Justification::topLeft, 2);
+    }
 
     // reads just enough of the project file for the thumbnail: track count, region spans, colours
     static void readPreview (const juce::File& f, Item& it)
@@ -215,7 +281,7 @@ private:
     void paintItem (juce::Graphics& g, const Item& it, juce::Rectangle<int> row, bool over) const
     {
         const auto r = row.toFloat();
-        g.setColour (over ? juce::Colour (0xff2a3038) : theme::panel.withAlpha (0.6f));
+        g.setColour (over ? juce::Colours::white.withAlpha (0.07f) : juce::Colours::white.withAlpha (0.025f));
         g.fillRoundedRectangle (r, 6.0f);
 
         // thumbnail: one thin lane per track, regions as bars in the track colour
@@ -252,7 +318,6 @@ private:
     juce::RecentlyOpenedFilesList& recent;
     juce::AudioDeviceManager& devices;
     std::vector<Item> items;
-    juce::TextButton newBtn { tr ("Yeni Proje") }, openBtn { tr ("Proje Aç…") }, settingsBtn { tr ("Ayarlar…") };
-    juce::Rectangle<int> side, list, templateArea;
+    juce::Rectangle<int> brand, logoArea, settingsLink, newCard, openCard, pills, listPanel, list;
     int chosenTemplate = 0;
 };

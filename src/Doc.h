@@ -130,7 +130,7 @@ inline double importClip (Engine& e, Doc& d, Channel& c, const juce::File& file,
     auto src = e.readSource (file);
     if (src == nullptr)
     {
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Load failed", file.getFileName());
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Açılamadı"), file.getFileName());
         return -1.0;
     }
 

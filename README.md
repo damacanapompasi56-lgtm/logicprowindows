@@ -1,10 +1,31 @@
-# MixDesk
+# Maşallah Studio
 
-Windows için kişisel, miks odaklı DAW (C++ / JUCE).
+Windows için kişisel DAW (C++ / JUCE). Pencerede görünen ad `APP_NAME` = "Maşallah Studio"; dosya, klasör ve exe adları ASCII: `MasallahStudio` (CMakeLists.txt'de tek yerden). Eski adı MixDesk; eski projeler ve ayarlar açılır.
+
+## 2. tur (Maşallah Studio)
+
+- **Çökme analizi:** `%APPDATA%\MasallahStudio\crash.log` (+ `crash.dmp`): yığın izi, iş parçacığı, son 32 işlem. Ayarlar > Plug-in'ler > "crash.log'u göster". Test: `MasallahStudio.exe --crashtest`.
+- **Korumalı plug-in modu** (Ayarlar > Plug-in'ler, varsayılan açık): her VST3 ayrı işlemde (`src/Sandbox.h`); çökme/donma yalnız o plug-in'i kapatır. `MS_TEST_VST3=<test.vst3> MasallahStudio.exe --selftest` uçtan uca dener.
+- **Görsel dil:** cam menüler/tooltip/plug-in seçici, vektör LCD ve ikonlar, yüksek DPI'da net önbellekler, logo (`referans/logo/logo.png`).
+- **Başlangıç ekranı ve Ayarlar:** Yeni Proje / Proje Aç kartları, Boş proje / Beat; Ayarlar'da Sesli Komut ve Dosyalar / Kütüphane sayfaları.
+- **Mikser:** Logic düzeni; M S I R (I = giriş dinleme), bitişik butonlar; Windows 11'de plug-in pencereleri yuvarlak, koyu çerçeveli.
+- **Region:** seçili tüm region'lara aynı anda fade / gain sürükleme (tek Undo); yuvarlak fade, hap şeklinde gain tutamacı, sürüklerken gain çizgisi; menüde "Aradaki boşlukları kapat", "Ritmik Gate…", "Export in Place".
+- **Ritmik Gate** (`src/GateDialog.h`): Reverse Reverb'ün gate motoru, başlangıç/bitiş hızı (nota/Hz), derinlik, BPM senkron, önizleme, gelişmiş (şekil, açık oran, 16 adım); seçili tüm region'lara, orijinal dosyaya dokunmadan, Undo ile.
+- **BPM ve Key Bul** (region sağ tık, `src/Analysis.h`, `src/AnalysisDialog.h`): spektral akı + autocorrelation ile ondalıklı BPM (yarı/çift tempo kontrolü), chroma + Krumhansl-Schmuckler ile tonalite (relative alternatif); güven %, alternatifler, Tap, metronomla dinle, projeye uygula; region'da "128 BPM · F# min" etiketi.
+- **Beat yapımı:** solda FL Studio tarzı **Tarayıcı** paneli (`src/Library.h`; kütüphane klasörleri ağaç olarak, favoriler, dizinli arama, tıkla dinle, sürükle-bırak kanala ya da step sequencer satırına). Step sequencer: 16/32 adım, fill (2'de 1, 4'te 1…), swing, adım velocity. Piyano roll: ölçek vurgusu, nota adları, Loop. Boş alan menüsünde en üstte "Davul kanalı ekle".
+- **Sesli komut** (`src/Voice.h`): üst çubuktaki mikrofon açar/kapatır. Çevrimdışı Vosk + küçük Türkçe model (build `voice\` klasörüne koyar; yoksa Ayarlar > Sesli Komut > "Türkçe modeli indir"). "Maşallah, kaydı başlat / durdur", "oynat", "durdur", "başa dön", "son kaydı sil", "15 saniye geri al", "on saniye geri al ve kaydı başlat", "metronomu aç / kapat", "sesi kıs / aç", "kanalı sustur", "geri al". Ayrı giriş akışı (Windows Audio, paylaşımlı); kaydı etkilemez. Bas-konuş: F9 ya da mikrofon butonu basılı.
+- `--selftest` artık `analysis`, `beat` (davul kanalı, sample atama, sequencer, piyano roll, tarayıcı) ve `voice` (komut ayrıştırma, Türkçe sayılar) testlerini de çalıştırır.
+- **Export** (Dosya > Export…, Ctrl+E; `src/Export.h`): WAV 16/24/32 float, FLAC, MP3, OGG, AAC/M4A ve MP4 video (görsel + şarkı adı, 1080p/720p, H.264 + AAC; ffmpeg kurulumla gelir). Aralık: tüm proje / seçili region'lar / Cycle; normalize, TPDF dither, ilerleme çubuğu ve bildirim.
+- **Cycle**: cetvelin üst şeridinde sürükleyerek aralık, tıklayınca aç/kapat; transport'ta Cycle butonu, Shift+C.
+- **Kurulum**: GitHub Actions Windows'ta derler, `--selftest` çalıştırır, Inno Setup ile `MasallahStudio x.y.z Setup.exe` (Başlat menüsü + masaüstü kısayolu, kaldırma) ve portable klasör üretir; ikisi de artifact. ffmpeg ve Türkçe ses modeli pakete dahil.
+- **Dil**: Ayarlar > Genel > Dil: Türkçe (varsayılan) ya da English (`src/Lang.h`, yeniden başlatınca).
+- Mesaj kutuları cam görünümde, küçük vektör rozetle (JUCE'un varsayılan büyük ikonu yok).
+
+İlerleme ve kalan işler: `YAPILACAKLAR.md`.
 
 **Şu anki faz: 12** (aşağıda "Faz 12")
 - Proje: JSON (`.mixdesk`): kanallar, fader/pan, ses yolları, plug-in ve durumları, send/routing. **File**: New, Open, Open Recent, Save, Save As (Ctrl+N/O/S, Ctrl+Shift+S).
-- Bounce (Ctrl+E): offline WAV, 24-bit / 32-bit float, örnekleme hızı seçimi.
+- Export (Ctrl+E): aşağıdaki "Export" maddesine bakın (eski adı Bounce).
 - Kaydedilmemiş değişiklikte uyarı (plug-in penceresindeki değişiklikler dahil).
 - Undo/Redo (Ctrl+Z / Ctrl+Y): fader, pan, mute/solo, insert, send (hedef, seviye, pre/post), çıkış.
 
@@ -35,7 +56,7 @@ Grafit tema, mavi vurgu (`src/Look.h`, renkler `src/Doc.h` içinde `theme`), yaz
 
 ## Faz 9: region bağlam menüsü
 
-- Tracks'te region'a sağ tık: Edit / Audio / Timing bölümleri (`src/RegionOps.h`). Split (playhead/cursor), Join, Copy/Paste/Duplicate, Rename, renk, Mute, Lock, Loop; Reverse, Normalize, Gain, Fade (süre+eğri), Crossfade, Transpose, Time Stretch, Bounce in Place, New Sample File; Snap, Quantize (transient), BPM'e uydur.
+- Tracks'te region'a sağ tık: Edit / Audio / Timing bölümleri (`src/RegionOps.h`). Split (playhead/cursor), Join, Copy/Paste/Duplicate, Rename, renk, Mute, Lock, Loop; Reverse, Normalize, Gain, Fade (süre+eğri), Crossfade, Transpose, Time Stretch, Export in Place, New Sample File; Snap, Quantize (transient), BPM'e uydur.
 - Cut aracı: bas, sürükle (Shift = ince, Alt = snap ters, büyüteç), bırak = kes. Çoklu seçim (Shift, kutu, Ctrl+A); kısayollar S/J/M/L.
 - Her işlem tek Undo adımı; orijinal ses dosyası değişmez (yeni sesler `Documents/MixDesk/Audio`). Derleme ve görsel kontrol henüz yapılmadı.
 

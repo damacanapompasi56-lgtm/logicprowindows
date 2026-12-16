@@ -2,9 +2,11 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <map>
 #include <set>
+#include "AudioIo.h"
 #include "Eq.h"
 #include "Clips.h"
 #include "Midi.h"
+#include "Sandbox.h"
 
 struct Insert : juce::AudioProcessorParameter::Listener
 {
@@ -15,6 +17,7 @@ struct Insert : juce::AudioProcessorParameter::Listener
     float wet = 0.0f; // audio thread: 0 = dry, 1 = processed; follows bypass in 20 ms ramps, so switching never clicks
     bool reported = false; // message thread: the crash warning was shown
     std::atomic<bool> edited { false }; // a parameter changed in the plug-in's editor
+    sandbox::Plugin* sandbox = nullptr; // set when the plug-in runs in its own process (protected mode)
     std::unique_ptr<std::atomic<bool>[]> touched; // per parameter: held by the plug-in's own editor
     int numTouched = 0;
 
@@ -274,7 +277,7 @@ struct Channel // a track, a bus (aux) or the master
     double recStart = 0.0;
 
     std::atomic<float> gain { 1.0f }, pan { 0.0f }, peak[2] { 0.0f, 0.0f };
-    std::atomic<bool> mute { false }, solo { false }, mono { false }, invert { false }, armed { false },
+    std::atomic<bool> mute { false }, solo { false }, mono { false }, invert { false }, armed { false }, monitor { false },
         touchGain { false }, touchPan { false };
     std::atomic<int> autoMode { 0 }, inputSel { 0 }; // input: 0 = in 1, 1 = in 2, 2 = in 1+2
     int group = 0; // fader group, 0 = none; message thread only
@@ -298,6 +301,10 @@ public:
     juce::AudioBuffer<float> mix;
     std::atomic<bool> playing { false }, recording { false }, metronome { false }, autoChanged { false };
     std::atomic<double> position { 0.0 }, bpm { 120.0 };
+    // Cycle (Logic): while on, playback from inside [cycleStart, cycleEnd) jumps back to its start (not while recording)
+    std::atomic<bool> cycle { false };
+    std::atomic<double> cycleStart { 0.0 }, cycleEnd { 0.0 };
+    bool cycleValid() const { return cycleEnd.load() - cycleStart.load() > 0.05; }
     std::atomic<int> beats { 4 }, unit { 4 }, latency { 0 }; // latency: plug-ins, in samples
     static constexpr size_t maxPoints = 20000; // room reserved per automation lane
     std::vector<Marker> markers;               // message thread only, sorted by time
@@ -485,14 +492,14 @@ public:
     {
         const auto folder = mediaDir != juce::File()
                                 ? mediaDir
-                                : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile (juce::String (APP_NAME) + "/Audio");
+                                : documentsFolder().getChildFile ("Audio");
         folder.createDirectory();
         const auto file = folder.getNonexistentChildFile (juce::File::createLegalFileName (name), ".wav");
         {
             juce::WavAudioFormat wav;
             std::unique_ptr<juce::FileOutputStream> stream (file.createOutputStream());
             if (stream == nullptr) return nullptr;
-            std::unique_ptr<juce::AudioFormatWriter> writer (wav.createWriterFor (stream.get(), rate, 2, 32, {}, 0));
+            std::unique_ptr<juce::AudioFormatWriter> writer (writerFor (wav, stream.get(), rate, 2, 32, 0));
             if (writer == nullptr) return nullptr;
             stream.release(); // the writer owns it now
             if (! writer->writeFromAudioSampleBuffer (audio, 0, audio.getNumSamples())) return nullptr;
@@ -761,12 +768,33 @@ public:
         return std::make_unique<ChannelEq>();
     }
 
+    // Ayarlar > Plug-in'ler > "Plug-in'leri korumalı çalıştır": each VST3 in its own process (see Sandbox.h)
+    std::atomic<bool> sandboxed { true };
+
+    // creates the plug-in object: in its own process when sandboxed, else here inside a crash guard (a plug-in that
+    // crashes while it is being made is left alone, the slot stays empty and the reason comes back in `error`)
+    std::unique_ptr<juce::AudioPluginInstance> createPlugin (juce::AudioPluginFormat& format, const juce::PluginDescription& d,
+                                                             juce::String& error, bool inSandbox)
+    {
+        if (d.pluginFormatName == BUILTIN_FORMAT) return makeBuiltin (d);
+        if (inSandbox) return sandbox::Plugin::create (d, sampleRate, blockSize, error);
+        std::unique_ptr<juce::AudioPluginInstance> p;
+        if (! crash::guarded (tr ("Plug-in oluşturuluyor: ") + d.name + " (" + d.manufacturerName + ")",
+                              [&] { p = format.createInstanceFromDescription (d, sampleRate, blockSize, error); }, &error))
+        {
+            crash::abandon (p);
+            return nullptr;
+        }
+        crash::reinstall(); // some plug-ins replace the crash handler when they load
+        return p;
+    }
+
     // created and prepared, not installed yet (see exchange). synchronous: for project and preset loading
     std::unique_ptr<Insert> makeInsert (juce::AudioPluginFormat& format, const juce::PluginDescription& d,
                                         juce::String& error, const juce::MemoryBlock* state = nullptr)
     {
-        auto plugin = d.pluginFormatName == BUILTIN_FORMAT ? makeBuiltin (d)
-                                                           : format.createInstanceFromDescription (d, sampleRate, blockSize, error);
+        crash::note (tr ("Plug-in yükleniyor: ") + d.name);
+        auto plugin = createPlugin (format, d, error, sandboxed.load());
         return wrapInsert (std::move (plugin), error, state);
     }
 
@@ -781,18 +809,35 @@ public:
 
         auto insert = std::make_unique<Insert>();
         insert->plugin = std::move (plugin);
+        insert->sandbox = dynamic_cast<sandbox::Plugin*> (insert->plugin.get());
         if (auto* rack = dynamic_cast<DrumRack*> (insert->plugin.get())) // its pads load their sample files
             rack->reader = [this] (const juce::File& f) { return readSource (f); };
-        prepareInsert (*insert);
-        if (channelsFor (*insert->plugin) > maxPluginChannels)
+
+        // preparing and restoring the state run the plug-in's own code: guarded, so a crash there only loses the slot
+        const auto name = insert->plugin->getName();
+        const bool ok = crash::guarded (tr ("Plug-in hazırlanıyor: ") + name, [&]
         {
-            error = "Too many plugin channels";
+            prepareInsert (*insert);
+            if (state != nullptr && channelsFor (*insert->plugin) <= maxPluginChannels)
+                insert->plugin->setStateInformation (state->getData(), (int) state->getSize());
+        }, &error);
+        if (! ok)
+        {
+            crash::abandon (insert->plugin);
             return nullptr;
         }
-
-        if (state != nullptr)
-            insert->plugin->setStateInformation (state->getData(), (int) state->getSize());
+        if (channelsFor (*insert->plugin) > maxPluginChannels)
+        {
+            error = juce::String::fromUTF8 ("Plug-in'in kanal sayısı çok fazla (en çok 32)");
+            return nullptr;
+        }
+        if (insert->sandbox != nullptr && insert->sandbox->failed())
+        {
+            error = juce::String::fromUTF8 ("Plug-in yanıt vermiyor");
+            return nullptr;
+        }
         insert->watch();
+        crash::note (tr ("Plug-in hazır: ") + name);
         return insert;
     }
 
@@ -803,26 +848,38 @@ public:
     void loadInsertAsync (juce::AudioPluginFormat& format, const juce::PluginDescription& d, Loaded done)
     {
         std::weak_ptr<bool> life = alive;
-        if (d.pluginFormatName == BUILTIN_FORMAT)
+        crash::note (tr ("Plug-in yükleniyor: ") + d.name + " (" + d.manufacturerName + ")");
+
+        if (sandboxed.load() && d.pluginFormatName != BUILTIN_FORMAT)
         {
-            juce::MessageManager::callAsync ([this, life, d, done]
+            // the slow part (starting the process, loading the plug-in there) runs on a background thread;
+            // only the finished, prepared insert reaches the message thread
+            const double rate = sampleRate;
+            const int block = blockSize;
+            juce::Thread::launch ([this, life, d, done, rate, block]
             {
-                if (life.expired()) return;
+                crash::setThreadRole ("plug-in yükleme");
                 juce::String error;
-                auto made = wrapInsert (makeBuiltin (d), error);
-                done (std::move (made), error);
+                auto held = std::make_shared<std::unique_ptr<juce::AudioPluginInstance>> (sandbox::Plugin::create (d, rate, block, error));
+                juce::MessageManager::callAsync ([this, life, done, held, error]
+                {
+                    if (life.expired()) return; // the app is closing: `held` takes the process down with it
+                    juce::String e (error);
+                    auto made = wrapInsert (std::move (*held), e);
+                    done (std::move (made), e);
+                });
             });
             return;
         }
 
-        format.createPluginInstanceAsync (d, sampleRate, blockSize,
-            [this, life, done] (std::unique_ptr<juce::AudioPluginInstance> p, const juce::String& err)
-            {
-                if (life.expired()) return; // the engine is gone (the app is closing)
-                juce::String error (err);
-                auto made = wrapInsert (std::move (p), error);
-                done (std::move (made), error);
-            });
+        // in this process: on the message thread (VST3 requires it), after the current event, inside a crash guard
+        juce::MessageManager::callAsync ([this, life, d, done, fmt = &format]
+        {
+            if (life.expired()) return; // the engine is gone (the app is closing)
+            juce::String error;
+            auto made = wrapInsert (createPlugin (*fmt, d, error, false), error);
+            done (std::move (made), error);
+        });
     }
 
     // true while c is one of this engine's channels (async callbacks check before they touch it)
@@ -991,7 +1048,7 @@ public:
     void locate (double seconds)
     {
         const juce::ScopedLock sl (lock);
-        playSamples = juce::jmax<juce::int64> (0, (juce::int64) std::llround (seconds * sampleRate));
+        playSamples = std::max<juce::int64> (0, (juce::int64) std::llround (seconds * sampleRate));
         position = (double) playSamples / sampleRate;
     }
 
@@ -1009,7 +1066,7 @@ public:
             std::unique_ptr<juce::FileOutputStream> stream (file.createOutputStream());
             if (stream == nullptr) continue;
 
-            std::unique_ptr<juce::AudioFormatWriter> writer (wav.createWriterFor (stream.get(), sampleRate, 2, 24, {}, 0));
+            std::unique_ptr<juce::AudioFormatWriter> writer (writerFor (wav, stream.get(), sampleRate, 2, 24, 0));
             if (writer == nullptr) continue;
             stream.release(); // the writer owns it now
 
@@ -1071,13 +1128,14 @@ public:
 
     void stopPreview() { playPreview (nullptr, 44100.0); }
 
-    // offline bounce: prepare() at the target rate first and keep the device callback detached
-    void startOffline()
+    // offline render (Export): prepare() at the target rate first and keep the device callback detached
+    void startOffline (double from = 0.0)
     {
+        const sandbox::OfflineScope offline;
         const juce::ScopedLock sl (lock);
         recording = false;
         inL = inR = nullptr;
-        locate (0.0);
+        locate (from);
         resetLanes();
         for (auto* c : order) prepareDelays (*c);
         playing = true;
@@ -1142,6 +1200,7 @@ public:
 
     void renderOffline (juce::AudioBuffer<float>& dest, int n)
     {
+        const sandbox::OfflineScope offline; // sandboxed plug-ins may take as long as they need
         const juce::ScopedLock sl (lock);
         render (n);
         for (int s = 0; s < 2; ++s) dest.copyFrom (s, 0, mix, s, 0, n);
@@ -1217,13 +1276,13 @@ public:
 
                 if (c->kind == ChannelKind::instrument)
                     playInstrument (*c, n, s0);
-                else if (c->armed && inL != nullptr) // an armed track plays its input instead of its regions
+                else if ((c->armed || c->monitor) && inL != nullptr) // armed or monitoring (I): the input instead of the regions
                 {
                     const float* l = c->inputSel == 1 ? inR : inL;
                     const float* r = c->inputSel == 2 ? inR : l;
                     if (l != nullptr) temp.copyFrom (0, 0, l, n);
                     if (r != nullptr) temp.copyFrom (1, 0, r, n);
-                    if (recording && playing && c->recorder != nullptr)
+                    if (c->armed && recording && playing && c->recorder != nullptr)
                         c->recorder->write (temp.getArrayOfReadPointers(), n); // dry, before the inserts
                 }
                 else if (playing)
@@ -1292,6 +1351,8 @@ public:
                                            const juce::AudioIODeviceCallbackContext&) override
     {
         const juce::ScopedNoDenormals noDenormals;
+        static thread_local bool named = false; // crash.log says when a crash happened on the audio thread
+        if (! named) { crash::setThreadRole ("ses"); named = true; }
         const auto startTicks = juce::Time::getHighResolutionTicks();
         for (int o = 0; o < numOut; ++o) juce::FloatVectorOperations::clear (out[o], n);
         struct Measure // the time this callback took, as a share of the time the block lasts
@@ -1316,7 +1377,11 @@ public:
 
         for (int done = 0; done < n && mix.getNumSamples() > 0;)
         {
-            const int k = juce::jmin (n - done, mix.getNumSamples());
+            int k = juce::jmin (n - done, mix.getNumSamples());
+            // the block is cut at the cycle end, so the jump back is sample-exact
+            const bool cycling = playing && ! recording && cycle && cycleValid();
+            const auto cEnd = (juce::int64) std::llround (cycleEnd.load() * sampleRate);
+            if (cycling && playSamples < cEnd && playSamples + k > cEnd) k = (int) (cEnd - playSamples);
             inL = in != nullptr && numIn > 0 && in[0] != nullptr ? in[0] + done : nullptr;
             inR = in != nullptr && numIn > 1 && in[1] != nullptr ? in[1] + done : nullptr;
 
@@ -1329,6 +1394,11 @@ public:
             uiBlock.clear();
             if (was && metronome) click (k, s0 - latency); // the click is for monitoring only, never bounced
             mixPreview (done, k);
+            if (cycling && playSamples >= cEnd && playSamples - k < cEnd)
+            {
+                playSamples = (juce::int64) std::llround (cycleStart.load() * sampleRate);
+                position = (double) playSamples / sampleRate;
+            }
 
             if (numOut == 1)
                 for (int s = 0; s < 2; ++s)
@@ -1478,7 +1548,8 @@ private:
         if (! sl.isLocked() || p.isSuspended()) return;
         fx.setSize (channelsFor (p), n, false, false, true);
         fx.clear();
-        if (! processGuarded (p, fx, instMidi) || ! std::isfinite (fx.getRMSLevel (0, 0, n)))
+        if (! processGuarded (p, fx, instMidi) || ! std::isfinite (fx.getRMSLevel (0, 0, n))
+            || (i->sandbox != nullptr && i->sandbox->failed()))
         {
             i->crashed = true;
             return;
@@ -1620,7 +1691,7 @@ private:
                 if (! eventStep (r, s0, n, startS, endS) || r.buf.getNumSamples() < n) continue;
 
                 r.buf.clear();
-                const int from = (int) juce::jmax<juce::int64> (0, startS - s0), to = (int) juce::jmin<juce::int64> (n, endS - s0);
+                const int from = (int) std::max<juce::int64> (0, startS - s0), to = (int) std::min<juce::int64> (n, endS - s0);
                 for (int ch = 0; ch < 2; ++ch)
                     for (int i = from; i < to; ++i)
                     {
@@ -1783,7 +1854,7 @@ private:
 
             const bool ran = processGuarded (p, fx, midi);
             midi.clear();
-            if (! ran || ! std::isfinite (fx.getRMSLevel (0, 0, n)))
+            if (! ran || ! std::isfinite (fx.getRMSLevel (0, 0, n)) || (i->sandbox != nullptr && i->sandbox->failed()))
             {
                 i->crashed = true;
                 i->bypass = true;
@@ -2035,4 +2106,41 @@ inline bool engineSelfTest()
 
     e.clear();
     return ok && e.tracks.empty() && e.buses.empty();
+}
+
+// protected mode inside the engine (env MS_TEST_VST3, see sandbox::selfTest): a sandboxed insert on a track, the
+// sound through it, then the plug-in crashes while playing; the engine must keep running, report it once, and the
+// track must go on with the dry signal
+inline bool engineSandboxTest (const juce::String& path)
+{
+    juce::VST3PluginFormat format;
+    juce::OwnedArray<juce::PluginDescription> types;
+    format.findAllTypesForFile (types, path);
+    if (types.isEmpty()) return false;
+
+    Engine e;
+    e.prepare (48000.0, 512);
+    e.sandboxed = true;
+    auto& t = e.add (ChannelKind::audio);
+    auto src = std::make_shared<Source>();
+    src->audio.setSize (2, 48000 * 4);
+    for (int s = 0; s < 2; ++s) juce::FloatVectorOperations::fill (src->audio.getWritePointer (s), 0.5f, 48000 * 4);
+    e.setClips (t, { e.makeClip (src, 0.0) });
+
+    juce::String error;
+    auto insert = e.makeInsert (format, *types[0], error);
+    if (insert == nullptr || insert->sandbox == nullptr) { std::printf ("  engine-sandbox: %s\n", error.toRawUTF8()); return false; }
+    insert->wet = 1.0f;
+    auto* plugin = insert->plugin.get();
+    e.setInsert (t, 0, std::move (insert));
+    e.playing = true;
+
+    auto level = [&e] { for (int i = 0; i < 3; ++i) e.render (512); return e.mix.getSample (0, 256); };
+    bool ok = std::abs (level() - 0.25f) < 0.01f; // gain 0.5 in the other process
+    plugin->getParameters()[1]->setValue (1.0f);  // make it crash
+    juce::String crashed;
+    for (int i = 0; i < 100 && crashed.isEmpty(); ++i) { level(); juce::Thread::sleep (20); crashed = e.takeCrashed(); }
+    ok = ok && crashed.isNotEmpty() && e.takeCrashed().isEmpty(); // reported once
+    ok = ok && std::abs (level() - 0.5f) < 0.01f;                 // dry signal goes on
+    return ok;
 }

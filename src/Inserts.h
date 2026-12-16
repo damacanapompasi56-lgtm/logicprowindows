@@ -6,8 +6,7 @@
 
 inline juce::File appFile (const juce::String& name)
 {
-    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
-               .getChildFile (APP_NAME).getChildFile (name);
+    return name.isEmpty() ? appDataFolder() : appDataFolder().getChildFile (name);
 }
 
 // runs in a child process, so a crashing plugin only takes down that process
@@ -259,13 +258,13 @@ private:
 
             const auto exe = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName();
             const size_t workers = (size_t) juce::jlimit (4, 8, juce::SystemStats::getNumCpus());
-            const size_t total = todo.size();
-            this->total = (int) total;
-            size_t next = 0, finished = 0;
+            const size_t jobs = todo.size();
+            this->total = (int) jobs;
+            size_t next = 0, completed = 0;
 
-            while ((next < total || ! running.empty()) && ! threadShouldExit())
+            while ((next < jobs || ! running.empty()) && ! threadShouldExit())
             {
-                while (running.size() < workers && next < total)
+                while (running.size() < workers && next < jobs)
                 {
                     auto j = std::move (todo[next++]);
                     j->temp = std::make_unique<juce::TemporaryFile> (".xml");
@@ -303,8 +302,8 @@ private:
                         const juce::ScopedLock sl (lock);
                         results.push_back (std::move (r));
                     }
-                    progress = (double) ++finished / (double) total;
-                    this->finished = (int) finished;
+                    progress = (double) ++completed / (double) jobs;
+                    this->finished = (int) completed;
                     publishCurrent (running);
                 }
 
@@ -471,7 +470,7 @@ private:
         bypass.setToggleState (! insert.bypass, juce::dontSendNotification); // lit = processing
         for (auto* b : std::initializer_list<juce::Component*> { &prev, &preset, &next })
             b->setEnabled (many);
-        preset.setButtonText (many ? p.getProgramName (p.getCurrentProgram()) : juce::String ("Manual"));
+        preset.setButtonText (many ? p.getProgramName (p.getCurrentProgram()) : juce::String (tr ("Elle")));
     }
 
     void select (int program)
@@ -515,7 +514,16 @@ struct PluginWindow : juce::DocumentWindow
     {
         setTitleBarHeight (0); // PluginFrame draws the header
         auto& p = *insert.plugin;
-        auto* editor = p.hasEditor() ? p.createEditorIfNeeded() : nullptr;
+        juce::AudioProcessorEditor* editor = nullptr;
+        juce::String error;
+        if (p.hasEditor() && ! crash::guarded (tr ("Plug-in penceresi açılıyor: ") + p.getName(),
+                                               [&] { editor = p.createEditorIfNeeded(); }, &error))
+        {
+            editor = nullptr; // whatever it made is left alone; the plug-in is switched off to be safe
+            insert.crashed = true;
+            insert.bypass = true;
+            toast (p.getName() + tr (": arayüz açılırken çöktü, plug-in kapatıldı. Ayrıntı: crash.log"), Toasts::error);
+        }
         if (editor == nullptr) editor = new juce::GenericAudioProcessorEditor (p);
         setResizable (editor->isResizable(), false);
         setContentOwned (new PluginFrame (insert, doc, editor, engine, channel), true);
@@ -546,6 +554,7 @@ inline void openPluginWindow (Insert& insert, Doc& doc, const juce::String& chan
         }
 
     window->setVisible (true);
+    if (auto* peer = window->getPeer()) backdrop::roundCorners (peer->getNativeHandle()); // Windows 11: rounded, dark frame
     window->toFront (true);
 }
 
@@ -694,7 +703,7 @@ private:
         {
             if (made != nullptr && eng->owns (ch)) dc->replaceInsert (*eng, *ch, at, std::move (made));
             else if (made == nullptr)
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, name, error);
+                toast (name + tr (" yüklenemedi: ") + error, Toasts::error);
             if (safe != nullptr)
             {
                 safe->loading = false;

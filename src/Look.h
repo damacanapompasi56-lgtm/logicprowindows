@@ -1,5 +1,6 @@
 #pragma once
 #include "Doc.h"
+#include <map>
 
 // MixDesk's own look: slate surfaces, amber controls, teal signal. Everything is drawn here,
 // so the controls themselves stay the plain JUCE ones.
@@ -11,7 +12,7 @@ public:
         setColourScheme (ColourScheme (theme::bg, theme::panel, theme::panel,
                                        theme::seam, theme::text, theme::accent,
                                        juce::Colours::white, theme::accent, theme::text));
-        setColour (juce::PopupMenu::backgroundColourId, juce::Colour (0xff23272d));
+        setColour (juce::PopupMenu::backgroundColourId, glassTop); // translucent: menu windows are made see-through
         setColour (juce::PopupMenu::highlightedBackgroundColourId, theme::accent);
         setColour (juce::PopupMenu::highlightedTextColourId, juce::Colours::white);
         setColour (juce::PopupMenu::textColourId, theme::text);
@@ -53,7 +54,7 @@ public:
         setColour (juce::ProgressBar::foregroundColourId, theme::accent);
         setColour (juce::ProgressBar::backgroundColourId, juce::Colour (0xff11151a));
         setColour (juce::ScrollBar::thumbColourId, juce::Colour (0xff566272));
-        setColour (juce::TooltipWindow::backgroundColourId, juce::Colour (0xff11151a));
+        setColour (juce::TooltipWindow::backgroundColourId, glassTop);
         setColour (juce::TooltipWindow::textColourId, theme::text);
         setColour (juce::TooltipWindow::outlineColourId, juce::Colour (0xff455161));
     }
@@ -69,7 +70,8 @@ public:
 
     juce::Font getTextButtonFont (juce::TextButton& b, int) override
     {
-        return b.getToggleState() ? Fonts::medium (11.5f) : Fonts::regular (11.5f);
+        const float size = b.getButtonText().length() <= 1 && b.getWidth() < 24 ? 10.5f : 11.5f; // M S I R in a narrow strip
+        return b.getToggleState() ? Fonts::medium (size) : Fonts::regular (size);
     }
     juce::Font getLabelFont (juce::Label& l) override               { return Fonts::regular (l.getFont().getHeight()); }
     juce::Font getPopupMenuFont() override                          { return Fonts::regular (13.0f); }
@@ -168,21 +170,46 @@ public:
         g.drawText (text, r, juce::Justification::centredLeft, false);
     }
 
-    // the app mark: a graphite tile with three fader caps
+    // the program's logo (referans/logo/logo.png, embedded), full size
+    static const juce::Image& logoImage()
+    {
+        static const juce::Image logo = []
+        {
+            for (int i = 0; i < BinaryData::namedResourceListSize; ++i)
+            {
+                const juce::String file (BinaryData::getNamedResourceOriginalFilename (BinaryData::namedResourceList[i]));
+                if (! file.endsWithIgnoreCase ("logo.png") && ! file.endsWithIgnoreCase ("icon.png")) continue;
+                int size = 0;
+                if (const auto* data = BinaryData::getNamedResource (BinaryData::namedResourceList[i], size))
+                    return juce::ImageFileFormat::loadFrom (data, (size_t) size);
+            }
+            return juce::Image();
+        }();
+        return logo;
+    }
+
+    // the logo inside r, proportions kept, sharp at any display scale: scaled down in halving steps to the real
+    // pixel size once, then reused
     static void drawLogo (juce::Graphics& g, juce::Rectangle<float> r)
     {
-        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff4a525e), r.getX(), r.getY(), juce::Colour (0xff23282f),
-                                                 r.getX(), r.getBottom(), false));
-        g.fillRoundedRectangle (r, r.getWidth() * 0.22f);
-        const float caps[] { 0.62f, 0.36f, 0.5f };
-        for (int i = 0; i < 3; ++i)
+        const auto& logo = logoImage();
+        if (logo.isNull()) return;
+        const float scale = g.getInternalContext().getPhysicalPixelScaleFactor();
+        const int px = juce::jlimit (8, 1024, juce::roundToInt (juce::jmin (r.getWidth(), r.getHeight()) * scale));
+        static std::map<int, juce::Image> sizes;
+        auto& img = sizes[px];
+        if (img.isNull())
         {
-            const float x = r.getX() + r.getWidth() * (0.25f + 0.25f * (float) i);
-            g.setColour (juce::Colour (0xff101317));
-            g.fillRect (x - 0.6f, r.getY() + r.getHeight() * 0.18f, 1.2f, r.getHeight() * 0.64f);
-            g.setColour (i == 1 ? theme::amber : juce::Colour (0xffe1e4e8));
-            g.fillRoundedRectangle (x - r.getWidth() * 0.09f, r.getY() + r.getHeight() * caps[i] - 1.2f, r.getWidth() * 0.18f, 2.4f, 0.8f);
+            img = logo;
+            while (img.getWidth() / 2 >= px)
+                img = img.rescaled (img.getWidth() / 2, img.getHeight() / 2, juce::Graphics::highResamplingQuality);
+            const float k = (float) px / (float) juce::jmax (img.getWidth(), img.getHeight());
+            img = img.rescaled (juce::jmax (1, juce::roundToInt ((float) img.getWidth() * k)),
+                                juce::jmax (1, juce::roundToInt ((float) img.getHeight() * k)), juce::Graphics::highResamplingQuality);
         }
+        const juce::Graphics::ScopedSaveState keep (g);
+        g.setImageResamplingQuality (juce::Graphics::highResamplingQuality);
+        g.drawImage (img, r, juce::RectanglePlacement::centred);
     }
 
     void drawLinearSlider (juce::Graphics& g, int x, int y, int width, int height, float pos, float minPos, float maxPos,
@@ -254,14 +281,153 @@ public:
         juce::ignoreUnused (s);
     }
 
+    // --- glass surfaces: menus, tooltips, the plug-in chooser ---------------------------------------------------
+    // a dark translucent body with a soft vertical gradient, a 1 px light line inside the top edge, a thin outline and
+    // rounded corners. menu windows are see-through (their background colour has alpha), so the corners stay clear
+
+    static constexpr float glassRadius = 8.0f;
+    static inline const juce::Colour glassTop { 0xf0343941 }, glassBottom { 0xf422262c };
+
+    static void drawGlass (juce::Graphics& g, juce::Rectangle<float> r, float radius = glassRadius)
+    {
+        g.setGradientFill (juce::ColourGradient (glassTop, 0.0f, r.getY(), glassBottom, 0.0f, r.getBottom(), false));
+        g.fillRoundedRectangle (r, radius);
+        g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.07f), 0.0f, r.getY(),
+                                                 juce::Colours::transparentWhite, 0.0f, r.getY() + 28.0f, false));
+        g.fillRoundedRectangle (r.reduced (1.0f), radius - 1.0f);          // a faint sheen at the top
+        g.setColour (juce::Colours::white.withAlpha (0.14f));
+        g.drawHorizontalLine (juce::roundToInt (r.getY() + 1.0f), r.getX() + radius, r.getRight() - radius); // inner light line
+        g.setColour (juce::Colours::black.withAlpha (0.55f));
+        g.drawRoundedRectangle (r.reduced (0.5f), radius, 1.0f);           // outline
+        g.setColour (juce::Colours::white.withAlpha (0.06f));
+        g.drawRoundedRectangle (r.reduced (1.5f), radius - 1.0f, 1.0f);    // inner light edge
+    }
+
     void drawPopupMenuBackground (juce::Graphics& g, int width, int height) override
     {
-        g.fillAll (juce::Colour (0xff23272d));
-        g.setColour (juce::Colours::white.withAlpha (0.05f));
-        g.fillRect (1, 1, width - 2, 1);
-        g.setColour (theme::seam);
-        g.drawRect (0, 0, width, height);
+        g.fillAll (juce::Colours::transparentBlack);
+        drawGlass (g, juce::Rectangle<float> (0.0f, 0.0f, (float) width, (float) height));
     }
+
+    int getPopupMenuBorderSize() override { return 6; }
+
+    void getIdealPopupMenuItemSize (const juce::String& text, bool separator, int standardHeight, int& w, int& h) override
+    {
+        if (separator) { w = 50; h = 9; return; }
+        h = standardHeight > 0 ? juce::jmax (standardHeight, 24) : 26;
+        // JUCE measures the text with the shortcut appended: room for both, plus the icon column and the margins
+        w = juce::roundToInt (juce::GlyphArrangement::getStringWidth (Fonts::regular (13.0f), text)) + 30 + 24 + h;
+    }
+
+    // item: soft rounded highlight, an icon (or tick) column on the left, the shortcut dimmed on the right
+    void drawPopupMenuItem (juce::Graphics& g, const juce::Rectangle<int>& area, bool separator, bool active, bool highlighted,
+                            bool ticked, bool hasSubMenu, const juce::String& text, const juce::String& shortcut,
+                            const juce::Drawable* icon, const juce::Colour* textColour) override
+    {
+        if (separator)
+        {
+            g.setColour (juce::Colours::white.withAlpha (0.08f));
+            g.fillRect (area.reduced (10, 0).withHeight (1).withY (area.getCentreY()));
+            return;
+        }
+
+        auto r = area.reduced (4, 1).toFloat();
+        if (highlighted && active)
+        {
+            g.setGradientFill (juce::ColourGradient (theme::accent.brighter (0.12f), 0.0f, r.getY(), theme::accent.darker (0.08f),
+                                                     0.0f, r.getBottom(), false));
+            g.fillRoundedRectangle (r, 5.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.18f));
+            g.drawHorizontalLine (juce::roundToInt (r.getY() + 1.0f), r.getX() + 4.0f, r.getRight() - 4.0f);
+        }
+
+        const auto textCol = ! active ? theme::dim.withAlpha (0.6f)
+                           : highlighted ? juce::Colours::white
+                           : textColour != nullptr ? *textColour : theme::text;
+        auto line = area.reduced (12, 0);
+        auto iconArea = line.removeFromLeft (18).toFloat();
+        if (icon != nullptr)
+            icon->drawWithin (g, iconArea.withSizeKeepingCentre (14.0f, 14.0f), juce::RectanglePlacement::centred, active ? 1.0f : 0.5f);
+        else if (ticked)
+        {
+            juce::Path tick;
+            const auto c = iconArea.withSizeKeepingCentre (10.0f, 10.0f);
+            tick.startNewSubPath (c.getX(), c.getCentreY());
+            tick.lineTo (c.getX() + c.getWidth() * 0.38f, c.getBottom() - 1.0f);
+            tick.lineTo (c.getRight(), c.getY() + 1.0f);
+            g.setColour (highlighted ? juce::Colours::white : theme::accent.brighter (0.3f));
+            g.strokePath (tick, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+        line.removeFromLeft (6);
+
+        if (hasSubMenu)
+        {
+            const auto a = line.removeFromRight (12).toFloat().withSizeKeepingCentre (5.0f, 9.0f);
+            juce::Path arrow;
+            arrow.startNewSubPath (a.getX(), a.getY());
+            arrow.lineTo (a.getRight(), a.getCentreY());
+            arrow.lineTo (a.getX(), a.getBottom());
+            g.setColour (textCol.withMultipliedAlpha (0.8f));
+            g.strokePath (arrow, juce::PathStrokeType (1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+        if (shortcut.isNotEmpty())
+        {
+            g.setFont (Fonts::regular (12.0f));
+            g.setColour (highlighted && active ? juce::Colours::white.withAlpha (0.75f) : theme::dim);
+            g.drawText (shortcut, line, juce::Justification::centredRight, false);
+        }
+
+        g.setFont (ticked ? Fonts::medium (13.0f) : Fonts::regular (13.0f));
+        g.setColour (textCol);
+        g.drawFittedText (text, line, juce::Justification::centredLeft, 1, 0.9f);
+    }
+
+    // a short fade when a menu opens (150 ms)
+    void preparePopupMenuWindow (juce::Component& w) override
+    {
+        w.setAlpha (0.0f);
+        juce::Desktop::getInstance().getAnimator().animateComponent (&w, w.getBounds(), 1.0f, 150, false, 1.0, 0.0);
+    }
+
+    juce::Rectangle<int> getTooltipBounds (const juce::String& text, juce::Point<int> pos, juce::Rectangle<int> parent) override
+    {
+        const int w = juce::jmin (420, juce::roundToInt (juce::GlyphArrangement::getStringWidth (Fonts::regular (12.0f), text)) + 24);
+        const int h = text.length() * 7 > 400 ? 44 : 28;
+        return juce::Rectangle<int> (pos.x > parent.getCentreX() ? pos.x - (w + 12) : pos.x + 18,
+                                     pos.y > parent.getCentreY() ? pos.y - (h + 6) : pos.y + 8, w, h).constrainedWithin (parent);
+    }
+
+    void drawTooltip (juce::Graphics& g, const juce::String& text, int width, int height) override
+    {
+        g.fillAll (juce::Colours::transparentBlack);
+        drawGlass (g, juce::Rectangle<float> (0.0f, 0.0f, (float) width, (float) height), 6.0f);
+        g.setColour (theme::text);
+        g.setFont (Fonts::regular (12.0f));
+        g.drawFittedText (text, juce::Rectangle<int> (0, 0, width, height).reduced (10, 4), juce::Justification::centredLeft, 2);
+    }
+
+    // the call-out box of the plug-in chooser and other pop-up panels: the same glass, with its pointer
+    void drawCallOutBoxBackground (juce::CallOutBox&, juce::Graphics& g, const juce::Path& path, juce::Image& cache) override
+    {
+        if (cache.isNull())
+        {
+            const auto b = path.getBounds().expanded (12.0f).getSmallestIntegerContainer();
+            cache = juce::Image (juce::Image::ARGB, juce::jmax (1, b.getRight()), juce::jmax (1, b.getBottom()), true);
+            juce::Graphics s (cache);
+            juce::DropShadow (juce::Colours::black.withAlpha (0.5f), 16, { 0, 5 }).drawForPath (s, path);
+        }
+        g.drawImageAt (cache, 0, 0);
+        const auto r = path.getBounds();
+        g.setGradientFill (juce::ColourGradient (glassTop, 0.0f, r.getY(), glassBottom, 0.0f, r.getBottom(), false));
+        g.fillPath (path);
+        g.setColour (juce::Colours::black.withAlpha (0.55f));
+        g.strokePath (path, juce::PathStrokeType (1.0f));
+        g.setColour (juce::Colours::white.withAlpha (0.08f));
+        g.strokePath (path, juce::PathStrokeType (1.0f), juce::AffineTransform::translation (0.0f, 1.0f));
+    }
+
+    int getCallOutBoxBorderSize (const juce::CallOutBox&) override { return 14; }
+    float getCallOutBoxCornerSize (const juce::CallOutBox&) override { return glassRadius; }
 
     void drawPopupMenuSectionHeader (juce::Graphics& g, const juce::Rectangle<int>& area, const juce::String& text) override
     {
@@ -284,6 +450,31 @@ public:
         g.setColour (down ? theme::accent : theme::slot.brighter (over ? 0.5f : 0.25f));
         g.fillRoundedRectangle (thumb, 3.0f);
     }
+
+    // message boxes: the glass panel and a small vector badge instead of JUCE's large circle icon
+    void drawAlertBox (juce::Graphics& g, juce::AlertWindow& alert, const juce::Rectangle<int>& textArea,
+                       juce::TextLayout& textLayout) override
+    {
+        g.fillAll (theme::panel); // the box is an opaque window: square corners in the panel colour, not black
+        drawGlass (g, alert.getLocalBounds().toFloat(), glassRadius);
+        int iconSpace = 0;
+        if (const auto type = alert.getAlertType(); type != juce::MessageBoxIconType::NoIcon)
+        {
+            const auto col = type == juce::MessageBoxIconType::WarningIcon ? juce::Colour (0xfff0a030) : theme::accent;
+            const auto badge = juce::Rectangle<float> ((float) textArea.getX(), (float) textArea.getY() + 2.0f, 30.0f, 30.0f);
+            g.setColour (col.withAlpha (0.16f));
+            g.fillEllipse (badge);
+            g.setColour (col);
+            g.drawEllipse (badge.reduced (0.75f), 1.5f);
+            g.setFont (Fonts::semibold (17.0f));
+            g.drawText (type == juce::MessageBoxIconType::WarningIcon ? "!" : type == juce::MessageBoxIconType::QuestionIcon ? "?" : "i",
+                        badge, juce::Justification::centred);
+            iconSpace = 46;
+        }
+        textLayout.draw (g, textArea.withTrimmedLeft (iconSpace).toFloat());
+    }
+
+    int getAlertWindowButtonHeight() override { return 30; }
 
     void drawProgressBar (juce::Graphics& g, juce::ProgressBar&, int width, int height, double progress,
                           const juce::String& text) override

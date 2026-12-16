@@ -1,9 +1,16 @@
 #pragma once
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "BinaryData.h"
+#include "Lang.h"
 
-// UI text is written in the sources as UTF-8 (MSVC builds with /utf-8); this turns it into a juce::String
-inline juce::String tr (const char* utf8) { return juce::String::fromUTF8 (utf8); }
+// UI text is written in the sources as UTF-8 (MSVC builds with /utf-8); this turns it into a juce::String, in English
+// when that language is chosen (Settings > Genel > Dil; see Lang.h)
+inline juce::String tr (const char* utf8)
+{
+    if (lang::english())
+        if (const auto* en = lang::lookup (utf8)) return juce::String::fromUTF8 (en);
+    return juce::String::fromUTF8 (utf8);
+}
 
 // capitals that also work for Turkish (i -> İ, ı -> I, ş -> Ş ...), for small captions
 inline juce::String upper (const juce::String& s)

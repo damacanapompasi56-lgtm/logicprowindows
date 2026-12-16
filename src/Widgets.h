@@ -183,6 +183,55 @@ namespace icons
         return out;
     }
 
+    // two arrows in a loop (Cycle)
+    inline juce::Path cycle()
+    {
+        juce::Path p, out;
+        p.startNewSubPath (0.22f, 0.62f);
+        p.lineTo (0.22f, 0.4f); p.quadraticTo (0.22f, 0.28f, 0.34f, 0.28f); p.lineTo (0.74f, 0.28f);
+        p.startNewSubPath (0.78f, 0.38f);
+        p.lineTo (0.78f, 0.6f); p.quadraticTo (0.78f, 0.72f, 0.66f, 0.72f); p.lineTo (0.26f, 0.72f);
+        juce::PathStrokeType (0.08f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded).createStrokedPath (out, p);
+        out.addTriangle (0.66f, 0.16f, 0.82f, 0.28f, 0.66f, 0.4f);
+        out.addTriangle (0.34f, 0.6f, 0.18f, 0.72f, 0.34f, 0.84f);
+        return out;
+    }
+
+    // a folder with a waveform (the sample browser)
+    inline juce::Path browser()
+    {
+        juce::Path p, out, wave;
+        p.startNewSubPath (0.1f, 0.24f); p.lineTo (0.38f, 0.24f); p.lineTo (0.46f, 0.32f); p.lineTo (0.9f, 0.32f);
+        p.lineTo (0.9f, 0.82f); p.lineTo (0.1f, 0.82f); p.closeSubPath();
+        juce::PathStrokeType (0.07f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded).createStrokedPath (out, p);
+        const float hs[] { 0.06f, 0.14f, 0.22f, 0.1f, 0.18f, 0.08f };
+        for (int i = 0; i < 6; ++i) wave.addRoundedRectangle (0.26f + (float) i * 0.09f, 0.57f - hs[i] * 0.7f, 0.05f, hs[i] * 1.4f, 0.02f);
+        out.addPath (wave);
+        return out;
+    }
+
+    // a five-pointed star (favourites)
+    inline juce::Path star()
+    {
+        juce::Path p;
+        p.addStar ({ 0.5f, 0.53f }, 5, 0.2f, 0.47f, 0.0f);
+        return p;
+    }
+
+    // a microphone (voice commands)
+    inline juce::Path mic()
+    {
+        juce::Path p, out, body;
+        body.addRoundedRectangle (0.36f, 0.08f, 0.28f, 0.48f, 0.14f);
+        p.startNewSubPath (0.22f, 0.42f);
+        p.cubicTo (0.22f, 0.8f, 0.78f, 0.8f, 0.78f, 0.42f);
+        p.startNewSubPath (0.5f, 0.72f); p.lineTo (0.5f, 0.9f);
+        p.startNewSubPath (0.34f, 0.9f); p.lineTo (0.66f, 0.9f);
+        juce::PathStrokeType (0.07f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded).createStrokedPath (out, p);
+        out.addPath (body);
+        return out;
+    }
+
     // the app mark: three short faders in a rounded square
     inline juce::Path logo()
     {

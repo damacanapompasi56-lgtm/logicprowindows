@@ -194,7 +194,9 @@ inline bool revProcess (const RevParams& p, juce::AudioBuffer<float>& b, double 
     std::unique_ptr<juce::AudioPluginInstance> owned;
     if (live == nullptr)
     {
-        owned = format->createInstanceFromDescription (p.vstDesc, rate, block, error);
+        if (! crash::guarded (tr ("Reverse Reverb plug-in'i oluşturuluyor: ") + p.vstDesc.name,
+                              [&] { owned = format->createInstanceFromDescription (p.vstDesc, rate, block, error); }, &error))
+            crash::abandon (owned);
         if (owned == nullptr) return false;
     }
     auto* plugin = live != nullptr ? live : owned.get();

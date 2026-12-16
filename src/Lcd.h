@@ -35,9 +35,11 @@ public:
 
     void paint (juce::Graphics& g) override
     {
-        if (cache.isNull() || cache.getWidth() != getWidth() || cache.getHeight() != getHeight())
-            renderCache();
-        g.drawImageAt (cache, 0, 0);
+        // the glass body is cached at the screen's real pixel size, so it is as sharp as the vector digits drawn on top
+        const float pixelScale = g.getInternalContext().getPhysicalPixelScaleFactor();
+        if (cache.isNull() || cacheSize != getLocalBounds().getBottomRight() || ! juce::approximatelyEqual (cacheScale, pixelScale))
+            renderCache (pixelScale);
+        g.drawImage (cache, getLocalBounds().toFloat(), juce::RectanglePlacement::stretchToFit);
 
         const auto parts = layout();
         const double pos = engine.position.load();
@@ -136,10 +138,14 @@ private:
         return p;
     }
 
-    void renderCache()
+    void renderCache (float pixelScale)
     {
-        cache = juce::Image (juce::Image::ARGB, juce::jmax (1, getWidth()), juce::jmax (1, getHeight()), true);
+        cacheScale = pixelScale;
+        cacheSize = getLocalBounds().getBottomRight();
+        cache = juce::Image (juce::Image::ARGB, juce::jmax (1, juce::roundToInt ((float) getWidth() * pixelScale)),
+                             juce::jmax (1, juce::roundToInt ((float) getHeight() * pixelScale)), true);
         juce::Graphics g (cache);
+        g.addTransform (juce::AffineTransform::scale (pixelScale));
         const auto r = getLocalBounds().toFloat().reduced (0.5f);
         g.setGradientFill (juce::ColourGradient (juce::Colour (0xff12161b), 0.0f, r.getY(), juce::Colour (0xff0a0c0f), 0.0f,
                                                  r.getBottom(), false));
@@ -173,7 +179,9 @@ private:
 
     Engine& engine;
     const juce::Colour ink { 0xffe9edf2 }, accent { 0xfff0a030 };
-    juce::Image cache;
+    juce::Image cache;           // the static LCD body, at physical pixel size
+    juce::Point<int> cacheSize;
+    float cacheScale = 1.0f;
     std::tuple<juce::int64, double, int, int, bool> shown;
     std::vector<double> taps;
     int tapFlash = 0;

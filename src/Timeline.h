@@ -6,6 +6,8 @@
 #include "Shortcuts.h"
 #include "ChannelPreset.h"
 #include "RegionDialogs.h"
+#include "GateDialog.h"
+#include "AnalysisDialog.h"
 #include "StepSeq.h"
 
 // what the Tracks area and the mixer ask the main window to do with channels (add, remove, copy, presets)
@@ -23,9 +25,17 @@ struct ChannelActions
 inline void addChannelItems (juce::PopupMenu& m, ChannelActions& a, Channel* after)
 {
     if (! a.add) return;
+    // the drum channel first and marked: it is the quickest way to a beat (Drum Rack + step sequencer)
+    if (a.addDrums)
+    {
+        juce::PopupMenu::Item drums (tr ("Davul kanalı ekle (Beat: Drum Rack + step sequencer)"));
+        drums.action = [&a, after] { a.addDrums (after); };
+        drums.colour = juce::Colour (0xfff0a030);
+        m.addItem (std::move (drums));
+        m.addSeparator();
+    }
     m.addItem (tr ("Audio kanalı ekle"), [&a, after] { a.add (ChannelKind::audio, after); });
     m.addItem (tr ("Instrument kanalı ekle"), [&a, after] { a.add (ChannelKind::instrument, after); });
-    if (a.addDrums) m.addItem (tr ("Davul kanalı ekle (Drum Rack)"), [&a, after] { a.addDrums (after); });
     m.addItem (tr ("Aux (FX) kanalı ekle"), [&a, after] { a.add (ChannelKind::aux, after); });
     m.addItem (tr ("Bus kanalı ekle"), [&a, after] { a.add (ChannelKind::bus, after); });
 }
@@ -71,11 +81,14 @@ inline void showChannelMenu (Channel& c, ChannelActions& a, std::function<void()
 // view: no scroll bars. wheel = scroll, Shift+wheel = sideways, Ctrl+wheel = zoom, Alt+wheel = track height, middle-drag =
 // pan; in the ruler: click = playhead, drag up/down = zoom, sideways = scroll.
 // lane: click = add a point, drag = move it, right-click = delete it, Shift-drag = draw a curve
-class Timeline : public juce::Component, public juce::FileDragAndDropTarget
+class Timeline : public juce::Component, public juce::FileDragAndDropTarget, public juce::DragAndDropTarget
 {
 public:
     enum Tool { pointer, scissors };
     std::function<void (double)> onZoom; // pixels per second changed from inside (Ctrl+wheel)
+    std::function<void (double)> onTempo; // "BPM ve Key Bul" > Projeye uygula
+    std::function<void()> onCycle;        // the Cycle changed (transport button)
+    Channel* focusedChannel() const { return focus; } // the track voice commands ("kanalı sustur") act on
     std::function<void (int)> onSnap;    // the region menu picked a grid: 1 = Off ... 6 = 1/32
     std::function<void (Tool)> onToolShown; // the tool in use changed (also while Ctrl is held), for the toolbar
 
@@ -227,6 +240,8 @@ public:
         hover = c.id;
         if (what.contains ("silence")) silenceDialog();
         if (what.contains ("transpose")) transposeDialog();
+        if (what.contains ("gate")) gateDialog();
+        if (what.contains ("analyse")) analyseDialog (c);
         if (what.contains ("reverse")) openReverse (c);
         if (what.contains ("eventfx")) openEventFx (c.id);
         if (what.contains ("steps") || what.contains ("piano"))
@@ -280,6 +295,18 @@ public:
             {
                 g.setFont (Fonts::regular (11.0f));
                 drawGrid (g, juce::Rectangle<int> (headW, 0, areaW(), rulerH).getIntersection (cb), true);
+                if (engine.cycleValid()) // Cycle: a band at the top of the ruler, amber when on
+                {
+                    const int x1 = xOf (engine.cycleStart), x2 = xOf (engine.cycleEnd);
+                    const auto band = juce::Rectangle<float> ((float) x1, 1.0f, (float) (x2 - x1), (float) cycleBandH - 1.0f);
+                    g.setColour (engine.cycle ? juce::Colour (0xfff0b030).withAlpha (0.85f) : theme::dim.withAlpha (0.35f));
+                    g.fillRoundedRectangle (band, 3.0f);
+                    if (engine.cycle)
+                    {
+                        g.setColour (juce::Colour (0x18f0b030));
+                        g.fillRect (x1, rulerH, x2 - x1, areaH());
+                    }
+                }
                 for (auto& m : engine.markers) // markers: a flag in the ruler
                 {
                     const int x = xOf (m.t);
@@ -360,6 +387,10 @@ public:
     {
         return files.size() > 0 && juce::File (files[0]).hasFileExtension ("wav;mp3;flac;aif;aiff");
     }
+
+    // samples dragged from the browser panel
+    bool isInterestedInDragSource (const SourceDetails& d) override { return ! dragFiles (d.description).isEmpty(); }
+    void itemDropped (const SourceDetails& d) override { filesDropped (dragFiles (d.description), d.localPosition.x, d.localPosition.y); }
 
     void filesDropped (const juce::StringArray& files, int x, int y) override
     {
@@ -592,7 +623,7 @@ private:
 
     struct Drag
     {
-        enum Kind { none, ruler, zoom, pan, clip, cutting, boxing, point, gain, fadeIn, fadeOut, trimStart, trimEnd } kind = none;
+        enum Kind { none, ruler, cycleSet, zoom, pan, clip, cutting, boxing, point, gain, fadeIn, fadeOut, trimStart, trimEnd } kind = none;
         Row *from = nullptr, *to = nullptr;
         int id = 0, downX = 0, downY = 0, index = -1;
         double grab = 0.0, start = 0.0, lastT = 0.0; // start: where the dragged region or the cut line is
@@ -602,12 +633,50 @@ private:
         std::set<int> kept;                          // boxing: what was selected before the box
         juce::Rectangle<int> box;
         Clip before;                                 // handle drags: the region as it was
+        std::vector<Clip> others;                    // gain / fade drags: the other selected regions as they were
     };
 
     // --- geometry ---
 
     int areaW() const { return getWidth() - headW; }
     int areaH() const { return getHeight() - rulerH; }
+public:
+    static constexpr int cycleBandH = 9; // the top of the ruler: Cycle band (drag = set, click = on/off)
+    void toggleCycle()
+    {
+        if (! engine.cycleValid()) setCycleToSelection();
+        else engine.cycle = ! engine.cycle;
+        if (onCycle) onCycle();
+        repaint();
+    }
+    // the time span of the selected regions (Export > Seçili region'lar)
+    bool selectionSpan (double& a, double& b) const
+    {
+        a = 1.0e9; b = 0.0;
+        for (auto* r : rows)
+            for (auto& c : r->clips)
+                if (picked.count (c.id) > 0) { a = juce::jmin (a, c.start); b = juce::jmax (b, c.end()); }
+        return b > a;
+    }
+    void setCycleToSelection()
+    {
+        double a = 1.0e9, b = 0.0;
+        for (auto* r : rows)
+            for (auto& c : r->clips)
+                if (picked.count (c.id) > 0) { a = juce::jmin (a, c.start); b = juce::jmax (b, c.end()); }
+        if (b <= a) // nothing selected: the bar under the playhead … four bars on
+        {
+            const double bar = 60.0 / engine.bpm.load() * engine.beats.load() * 4.0 / engine.unit.load();
+            a = std::floor (engine.position.load() / bar) * bar;
+            b = a + 4.0 * bar;
+        }
+        engine.cycleStart = a;
+        engine.cycleEnd = b;
+        engine.cycle = true;
+        if (onCycle) onCycle();
+        repaint();
+    }
+private:
     int xOf (double t) const { return headW + (int) std::lround ((t - viewStart) * pps); }
     double tOf (int x) const { return viewStart + (double) (x - headW) / pps; }
     int rowTop (const Row& r) const { return rulerH + r.y - scrollY; }
@@ -648,6 +717,14 @@ private:
             const int top = rowTop (*r);
             if (y >= top && y < top + r->h) return r;
         }
+        return nullptr;
+    }
+
+    Clip* clipById (int id) // the region shown with this id, or nullptr
+    {
+        for (auto* r : rows)
+            for (auto& c : r->clips)
+                if (c.id == id) return &c;
         return nullptr;
     }
 
@@ -914,7 +991,7 @@ private:
     void transposeDialog();
     void stretchDialog();
     void tempoDialog();
-    void showMenu (bool onClip, double cursor, int fadeZone = 0);
+    void showMenu (bool onClip, double at, int fadeZone = 0);
     void fadeMenu (int side);                 // right-click on a fade: curve type, Speed Down / Up
     int fadeZoneAt (const Row& r, const Clip& c, juce::Point<int> p) const; // 1 = in the fade-in, 2 = fade-out, 0 = neither
     bool handleAt (const Row& r, const Clip& c, juce::Point<int> p, int& which) const;
@@ -943,6 +1020,12 @@ private:
     void newMidiRegion (Row& r, double at, bool open = true);
     void quantizeMidi (double grid);
     void silenceDialog();
+    void gateDialog();                                   // Ritmik Gate… (GateDialog.h)
+    void analyseDialog (const Clip& c);                  // BPM ve Key Bul… (AnalysisDialog.h)
+    void applyGate (const RevParams& p);
+    void previewGate (const RevParams& p);
+    juce::AudioBuffer<float> gatedAudio (const Clip& c, const RevParams& p, double& rate);
+    void removeGaps();                                   // the selected regions close up, one after the other
     void stripSilence (const SilenceView::Params& p);
     void addMarker (double t, const juce::String& name = {});
     void pickRegionColour (juce::Colour now);
@@ -1067,7 +1150,7 @@ private:
         g.setFont (Fonts::regular (11.0f));
         g.drawText (r.laneName, box.getX() + 6, box.getY() + 1, 300, 14, juce::Justification::centredLeft, false);
         if (r.pts.empty())
-            g.drawText ("Click to add points, Shift+drag to draw", box, juce::Justification::centred, false);
+            g.drawText (tr ("Tıkla: nokta ekle  •  Shift+sürükle: çiz"), box, juce::Justification::centred, false);
     }
 
     // waveform overview: min / max of every 256 samples, made once per audio source, so zoomed-out drawing is cheap
@@ -1112,6 +1195,7 @@ private:
     Tool tool = pointer, shownTool = pointer;
     int hover = 0, hoverShown = 0; // the region under the mouse: its handles are drawn
     SilenceView::Params silenceParams;  // the last Strip Silence settings
+    RevParams gateParams;               // the last Ritmik Gate settings
     std::unique_ptr<MidiEditorWindow> midiEditor; // piano roll / step sequencer of one MIDI region
     juce::Point<int> menuScreenPos;
     bool zoomDrag = false;

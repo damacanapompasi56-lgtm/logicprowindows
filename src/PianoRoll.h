@@ -10,6 +10,7 @@ struct MidiHost
     std::function<Channel*()> channel;
     std::function<void (std::shared_ptr<const MidiData>)> commit;
     std::function<void()> playStop;
+    std::function<void (double)> resize; // new region length in seconds (step sequencer 16/32)
     Engine* engine = nullptr;
 };
 
@@ -24,6 +25,7 @@ inline double midiBeatOf (const MidiHost& h, const Clip& c, double timelineSecon
 // wheel scrolls, Ctrl+wheel zooms time, Alt+wheel zooms keys. the velocity lane at the bottom: drag the bars
 class PianoRoll : public juce::Component, private juce::Timer
 {
+    friend struct BeatTest;
 public:
     PianoRoll (MidiHost h) : host (std::move (h))
     {
@@ -33,7 +35,17 @@ public:
         snap.setButtonText ("Snap");
         snap.setToggleState (true, juce::dontSendNotification);
         quantize.onClick = [this] { quantizeNotes(); };
-        for (auto* c : std::initializer_list<juce::Component*> { &grid, &snap, &quantize })
+        // scale highlight: the notes outside the chosen scale get darker rows
+        scaleRoot.addItem (tr ("Ölçek: kapalı"), 1);
+        for (int k = 0; k < 12; ++k) scaleRoot.addItem (juce::String ("C C#D D#E F F#G G#A A#B ").substring (k * 2, k * 2 + 2).trim(), k + 2);
+        scaleRoot.setSelectedId (1, juce::dontSendNotification);
+        scaleRoot.onChange = [this] { repaint(); };
+        scaleMode.addItemList ({ tr ("Majör"), tr ("Minör"), tr ("Harmonik minör"), "Dorian", tr ("Pentatonik minör") }, 1);
+        scaleMode.setSelectedId (1, juce::dontSendNotification);
+        scaleMode.onChange = [this] { repaint(); };
+        loop.setButtonText ("Loop");
+        loop.setTooltip (tr ("Çalarken region'ın sonundan başına döner"));
+        for (auto* c : std::initializer_list<juce::Component*> { &grid, &snap, &quantize, &scaleRoot, &scaleMode, &loop })
         {
             c->setWantsKeyboardFocus (false);
             addAndMakeVisible (c);
@@ -71,6 +83,9 @@ public:
             const int y = yOf (p);
             const bool black = isBlack (p);
             g.setColour (black ? juce::Colour (0xff1a1d21) : juce::Colour (0xff22262b));
+            if (scaleRoot.getSelectedId() > 1) // in-scale rows lighter, the root tinted
+                g.setColour (! inScale (p) ? juce::Colour (0xff15171a)
+                             : (p - (scaleRoot.getSelectedId() - 2)) % 12 == 0 ? juce::Colour (0xff27303b) : juce::Colour (0xff23272c));
             g.fillRect (area.getX(), y, area.getWidth(), keyH);
             if (p % 12 == 0) { g.setColour (theme::seam); g.fillRect (area.getX(), y + keyH - 1, area.getWidth(), 1); }
         }
@@ -139,11 +154,13 @@ public:
             const bool black = isBlack (p);
             g.setColour (p == pressedKey ? theme::accent : black ? juce::Colour (0xff222428) : juce::Colour (0xffe8eaed));
             g.fillRect (keys.getX(), y, black ? keys.getWidth() * 2 / 3 : keys.getWidth(), keyH - 1);
-            if (p % 12 == 0)
+            if (p % 12 == 0 || keyH >= 11) // C with its octave always; every key when the rows are tall enough
             {
-                g.setColour (juce::Colour (0xff555a61));
-                g.setFont (Fonts::regular (9.5f));
-                g.drawText ("C" + juce::String (p / 12 - 1), keys.withY (y).withHeight (keyH).reduced (3, 0), juce::Justification::centredRight);
+                static const char* names[] { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+                g.setColour (black ? juce::Colour (0xff8a9098) : juce::Colour (0xff555a61));
+                g.setFont (p % 12 == 0 ? Fonts::medium (9.5f) : Fonts::regular (8.5f));
+                g.drawText (juce::String (names[p % 12]) + (p % 12 == 0 ? juce::String (p / 12 - 1) : juce::String()),
+                            keys.withY (y).withHeight (keyH).reduced (3, 0), juce::Justification::centredRight);
             }
         }
 
@@ -173,6 +190,23 @@ public:
         snap.setBounds (bar.removeFromLeft (70));
         bar.removeFromLeft (8);
         quantize.setBounds (bar.removeFromLeft (110));
+        bar.removeFromLeft (16);
+        scaleRoot.setBounds (bar.removeFromLeft (120));
+        bar.removeFromLeft (6);
+        scaleMode.setBounds (bar.removeFromLeft (130));
+        bar.removeFromLeft (16);
+        loop.setBounds (bar.removeFromLeft (70));
+    }
+
+    // is the pitch in the scale chosen on the bar (always true when the highlight is off)
+    bool inScale (int pitch) const
+    {
+        if (scaleRoot.getSelectedId() <= 1) return true;
+        static const std::vector<int> modes[] { { 0, 2, 4, 5, 7, 9, 11 }, { 0, 2, 3, 5, 7, 8, 10 }, { 0, 2, 3, 5, 7, 8, 11 },
+                                                { 0, 2, 3, 5, 7, 9, 10 }, { 0, 3, 5, 7, 10 } };
+        const int degree = ((pitch - (scaleRoot.getSelectedId() - 2)) % 12 + 12) % 12;
+        const auto& m = modes[juce::jlimit (0, 4, scaleMode.getSelectedItemIndex())];
+        return std::find (m.begin(), m.end(), degree) != m.end();
     }
 
     void mouseDown (const juce::MouseEvent& e) override
@@ -504,6 +538,12 @@ private:
                 selected.clear();
             }
         if (host.engine->playing) repaint (noteArea().withHeight (noteArea().getHeight() + velH));
+
+        // Loop: while playing, past the region's end jumps back to its start
+        if (loop.getToggleState() && host.engine->playing)
+            if (const auto clip = host.get ? host.get() : std::nullopt; clip.has_value())
+                if (const double pos = host.engine->position.load(); pos >= clip->end() - 0.01 || pos < clip->start - 0.5)
+                    host.engine->locate (clip->start);
     }
 
     MidiHost host;
@@ -514,6 +554,8 @@ private:
     juce::ComboBox grid;
     juce::ToggleButton snap;
     juce::TextButton quantize { "Quantize (Q)" };
+    juce::ComboBox scaleRoot, scaleMode;
+    juce::ToggleButton loop;
     Drag drag = Drag::none;
     juce::Rectangle<int> boxRect;
     double ppb = 80.0, leftBeat = 0.0, downBeat = 0.0;

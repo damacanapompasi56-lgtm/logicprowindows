@@ -9,22 +9,56 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # the program's name and version are set once, in CMakeLists.txt
+      - run: cmake -B build -A x64
+
+      # the program's name, version and file names are set once, in CMakeLists.txt; CMake writes them to build/appinfo.txt
       - name: App name and version
         id: app
         shell: pwsh
         run: |
-          $c = Get-Content CMakeLists.txt -Raw
-          $name = [regex]::Match($c, 'set\(APP_NAME "([^"]+)"\)').Groups[1].Value
-          $ver = [regex]::Match($c, 'set\(APP_VERSION "([^"]+)"\)').Groups[1].Value
-          if (-not $name -or -not $ver) { Write-Error "APP_NAME / APP_VERSION not found in CMakeLists.txt"; exit 1 }
-          "name=$name" >> $env:GITHUB_OUTPUT
-          "version=$ver" >> $env:GITHUB_OUTPUT
-          "exe=build/${name}_artefacts/Release/${name}.exe" >> $env:GITHUB_OUTPUT
-          "dir=build/${name}_artefacts/Release" >> $env:GITHUB_OUTPUT
+          $info = @{}
+          Get-Content build/appinfo.txt -Encoding utf8 | ForEach-Object { $k, $v = $_ -split '=', 2; if ($k) { $info[$k] = $v } }
+          foreach ($k in 'name','version','file','exe','dir','ico','logo') {
+            if (-not $info[$k]) { Write-Error "$k missing in build/appinfo.txt"; exit 1 }
+            "$k=$($info[$k])" >> $env:GITHUB_OUTPUT
+          }
 
-      - run: cmake -B build -A x64
       - run: cmake --build build --config Release --parallel
+
+      # voice commands (Bölüm 9): offline recognizer (Vosk) + small Turkish model, next to the exe in voice\
+      # a failed download only leaves the feature to Settings > Sesli Komut > "Türkçe modeli indir"
+      - name: Voice model (Vosk)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $voice = Join-Path (Resolve-Path "${{ steps.app.outputs.dir }}").Path "voice"
+          New-Item -ItemType Directory -Force $voice | Out-Null
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest https://github.com/alphacep/vosk-api/releases/download/v0.3.45/vosk-win64-0.3.45.zip -OutFile vosk.zip
+          Expand-Archive vosk.zip -DestinationPath vosk-lib -Force
+          Get-ChildItem vosk-lib -Recurse -Filter *.dll | Copy-Item -Destination $voice
+          Invoke-WebRequest https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip -OutFile model.zip
+          Expand-Archive model.zip -DestinationPath vosk-model -Force
+          $m = Get-ChildItem vosk-model -Directory | Select-Object -First 1
+          Copy-Item $m.FullName (Join-Path $voice "model") -Recurse -Force
+          Get-ChildItem $voice
+
+      # Export (Bölüm 10): MP3 / AAC / MP4 are encoded by ffmpeg, shipped in ffmpeg\ next to the exe (static GPL build:
+      # libmp3lame, AAC, libx264). Personal use; the licence file goes along
+      - name: ffmpeg
+        shell: pwsh
+        continue-on-error: true # without it Export offers WAV / FLAC / OGG and explains what is missing
+        run: |
+          $dest = Join-Path (Resolve-Path "${{ steps.app.outputs.dir }}").Path "ffmpeg"
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dl -Force
+          $exe = Get-ChildItem ffmpeg-dl -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $exe) { Write-Error "ffmpeg.exe not in the download"; exit 1 }
+          Copy-Item $exe.FullName $dest
+          Get-ChildItem ffmpeg-dl -Recurse -Filter LICENSE* | Select-Object -First 1 | Copy-Item -Destination (Join-Path $dest "LICENSE.txt")
+          & (Join-Path $dest "ffmpeg.exe") -hide_banner -version | Select-Object -First 1
 
       - name: Self-test
         shell: pwsh
@@ -41,6 +75,14 @@ jobs:
           if ($p.HasExited) { exit 1 }
           Stop-Process $p
 
+      - name: Crash report test (crash.log is written)
+        shell: pwsh
+        run: |
+          $p = Start-Process "${{ steps.app.outputs.exe }}" -ArgumentList --crashtest -PassThru -Wait
+          $log = Join-Path $env:APPDATA "${{ steps.app.outputs.file }}\crash.log"
+          if (-not (Test-Path $log)) { Write-Error "crash.log was not written"; exit 1 }
+          Get-Content $log -Encoding utf8 -Tail 30
+
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --no-progress -y
@@ -52,19 +94,34 @@ jobs:
           if (-not (Test-Path $iscc)) { $iscc = (Get-Command ISCC.exe -ErrorAction Stop).Source }
           $dir = (Resolve-Path "${{ steps.app.outputs.dir }}").Path
           New-Item -ItemType Directory -Force dist | Out-Null
+          ./tools/installer-images.ps1 -Logo "${{ steps.app.outputs.logo }}" -OutDir build/installer
           & $iscc "/DAppName=${{ steps.app.outputs.name }}" "/DAppVersion=${{ steps.app.outputs.version }}" `
-                  "/DExeDir=$dir" "/DIconFile=$pwd\resources\icon.ico" "/DOutDir=$pwd\dist" installer\setup.iss
+                  "/DAppFile=${{ steps.app.outputs.file }}" "/DExeDir=$dir" "/DIconFile=${{ steps.app.outputs.ico }}" `
+                  "/DImageDir=$pwd\build\installer" "/DOutDir=$pwd\dist" installer\setup.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-ChildItem dist
 
+      - name: Portable folder
+        shell: pwsh
+        run: |
+          $out = "portable/${{ steps.app.outputs.file }}"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "${{ steps.app.outputs.exe }}" $out
+          $pdb = [IO.Path]::ChangeExtension("${{ steps.app.outputs.exe }}", ".pdb")
+          if (Test-Path $pdb) { Copy-Item $pdb $out }   # gives crash.log function names and line numbers
+          foreach ($sub in 'voice', 'ffmpeg') {   # voice commands and Export (MP3 / AAC / MP4) need these folders
+            $src = Join-Path (Split-Path "${{ steps.app.outputs.exe }}") $sub
+            if (Test-Path $src) { Copy-Item $src $out -Recurse }
+          }
+
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.app.outputs.name }}-${{ steps.app.outputs.version }}-Setup
+          name: ${{ steps.app.outputs.file }} ${{ steps.app.outputs.version }} Setup
           path: dist/*.exe
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.app.outputs.name }}-${{ steps.app.outputs.version }}-portable
-          path: ${{ steps.app.outputs.exe }}
+          name: ${{ steps.app.outputs.file }} ${{ steps.app.outputs.version }} portable
+          path: portable
           if-no-files-found: error

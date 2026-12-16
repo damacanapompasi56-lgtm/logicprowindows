@@ -1,6 +1,7 @@
 #pragma once
 #include "Shortcuts.h"
 #include "Look.h"
+#include "VoiceFiles.h"
 
 // the program's own settings (not the project's): kept in prefs.xml next to the audio and plug-in settings
 struct Prefs
@@ -18,9 +19,26 @@ struct Prefs
     bool startPage() const      { return file.getBoolValue ("startPage", true); }
     int defaultSnap() const     { return file.getIntValue ("snap", 3); }     // 1 Off ... 6 1/32
     int uiScale() const         { return file.getIntValue ("uiScale", 100); }
+    bool english() const        { return file.getValue ("language") == "en"; }
     int stripWidth() const      { return file.getIntValue ("stripWidth", 84); }
     int trackHeight() const     { return file.getIntValue ("trackHeight", 76); }
     juce::String sig() const    { return file.getValue ("sig", "4/4"); }
+    bool sandboxPlugins() const { return file.getBoolValue ("sandboxPlugins", true); } // each VST3 in its own process
+
+    // Sesli Komut (Bölüm 9)
+    bool voiceEnabled() const        { return file.getBoolValue ("voiceEnabled", false); }
+    juce::String voiceWake() const   { return file.getValue ("voiceWake", juce::String::fromUTF8 ("Maşallah")); }
+    juce::String voiceMic() const    { return file.getValue ("voiceMic", {}); }
+    int voiceSensitivity() const     { return file.getIntValue ("voiceSensitivity", 60); }
+    bool voicePushToTalk() const     { return file.getBoolValue ("voicePtt", false); }
+
+    // Dosyalar / Kütüphane: sample library folders (the browser of the drum editor), recordings folder
+    juce::StringArray libraryFolders() const
+    {
+        return juce::StringArray::fromTokens (file.getValue ("libraryFolders", {}), "|", "");
+    }
+    void setLibraryFolders (const juce::StringArray& f) { set ("libraryFolders", f.joinIntoString ("|")); }
+    juce::String recordFolder() const { return file.getValue ("recordFolder", {}); }
 
     void set (const juce::String& key, const juce::var& v) { file.setValue (key, v); file.saveIfNeeded(); }
 
@@ -94,6 +112,12 @@ protected:
 
     juce::Rectangle<int> rest() const { return cursor; }
 
+public:
+    // how tall the page needs to be after its last layout (the settings window scrolls when it is taller)
+    virtual int contentHeight() const { return cursor.getY() + 24; }
+
+protected:
+
     juce::String title;
     juce::Rectangle<int> cursor;
     std::vector<Text> labels, notes;
@@ -103,7 +127,7 @@ protected:
 class AudioPage : public SettingsPage, private juce::ChangeListener
 {
 public:
-    explicit AudioPage (juce::AudioDeviceManager& dm) : SettingsPage ("Ses"), devices (dm)
+    explicit AudioPage (juce::AudioDeviceManager& dm) : SettingsPage (tr ("Ses")), devices (dm)
     {
         for (auto* c : { &typeBox, &outBox, &inBox, &rateBox, &bufferBox })
         {
@@ -305,7 +329,7 @@ private:
 class GeneralPage : public SettingsPage
 {
 public:
-    GeneralPage (Prefs& p, std::function<void()> changed) : SettingsPage ("Genel"), prefs (p), onChange (std::move (changed))
+    GeneralPage (Prefs& p, std::function<void()> changed) : SettingsPage (tr ("Genel")), prefs (p), onChange (std::move (changed))
     {
         startPage.setButtonText (tr ("Açılışta başlangıç ekranını göster"));
         startPage.setToggleState (prefs.startPage(), juce::dontSendNotification);
@@ -316,12 +340,19 @@ public:
         sig.addItemList ({ "2/4", "3/4", "4/4", "5/4", "6/8", "7/8", "12/8" }, 1);
         sig.setText (prefs.sig(), juce::dontSendNotification);
         sig.onChange = [this] { prefs.set ("sig", sig.getText()); };
-        for (auto* c : std::initializer_list<juce::Component*> { &startPage, &snap, &sig }) addAndMakeVisible (c);
+        language.addItem (juce::String::fromUTF8 ("Türkçe"), 1);
+        language.addItem ("English", 2);
+        language.setSelectedId (prefs.english() ? 2 : 1, juce::dontSendNotification);
+        language.onChange = [this] { prefs.set ("language", language.getSelectedId() == 2 ? "en" : "tr"); repaint(); };
+        for (auto* c : std::initializer_list<juce::Component*> { &startPage, &snap, &sig, &language }) addAndMakeVisible (c);
     }
 
     void resized() override
     {
         begin();
+        heading (lang::english() ? juce::String ("Language") : tr ("Dil") + " / Language");
+        language.setBounds (row (tr ("Dil")).removeFromLeft (160));
+        note (tr ("Yeniden başlatınca geçerli olur.") + (lang::english() ? juce::String() : juce::String ("  (Takes effect after a restart.)")));
         heading (tr ("Açılış"));
         startPage.setBounds (row (tr ("Başlangıç ekranı")).removeFromLeft (360));
         heading (tr ("Yeni projeler"));
@@ -334,7 +365,7 @@ private:
     Prefs& prefs;
     std::function<void()> onChange;
     juce::ToggleButton startPage;
-    juce::ComboBox snap, sig;
+    juce::ComboBox snap, sig, language;
 };
 
 // Klavye Kısayolları: every command with its key; click a key to set a new one (Esc cancels, Backspace clears)
@@ -424,8 +455,15 @@ private:
 class PluginPage : public SettingsPage, private juce::ListBoxModel, private juce::Timer
 {
 public:
-    explicit PluginPage (PluginLibrary& l) : SettingsPage ("Plug-in'ler"), library (l)
+    PluginPage (PluginLibrary& l, Prefs& p, std::function<void()> changed)
+        : SettingsPage (tr ("Plug-in'ler")), library (l), prefs (p), onChange (std::move (changed))
     {
+        sandbox.setButtonText (tr ("Plug-in'leri korumalı çalıştır"));
+        sandbox.setToggleState (prefs.sandboxPlugins(), juce::dontSendNotification);
+        sandbox.onClick = [this] { prefs.set ("sandboxPlugins", sandbox.getToggleState()); if (onChange) onChange(); };
+        showLog.onClick = [] { if (crash::logFile().existsAsFile()) crash::logFile().revealToUser(); else toast (tr ("Henüz çökme kaydı yok.")); };
+        addAndMakeVisible (sandbox);
+        addAndMakeVisible (showLog);
         folders.setModel (this);
         folders.setRowHeight (24);
         addAndMakeVisible (folders);
@@ -446,6 +484,11 @@ public:
     void resized() override
     {
         begin();
+        heading (tr ("Güvenlik"));
+        sandbox.setBounds (row (tr ("Korumalı mod")).removeFromLeft (320));
+        note (tr ("Her plug-in ayrı bir işlemde çalışır: bir plug-in çökerse ya da donarsa yalnız o kapanır, program açık kalır. "
+                  "Değişiklik yeni yüklenen plug-in'lere uygulanır. Kapalıyken plug-in'ler programın içinde çalışır (biraz daha hafif)."), 48);
+        showLog.setBounds (row (tr ("Çökme raporu")).removeFromLeft (200));
         heading (tr ("VST3 klasörleri"));
         auto r = row (tr ("Taranan klasörler"), 120);
         folders.setBounds (r);
@@ -484,6 +527,10 @@ private:
     }
 
     PluginLibrary& library;
+    Prefs& prefs;
+    std::function<void()> onChange;
+    juce::ToggleButton sandbox;
+    juce::TextButton showLog { tr ("crash.log'u göster") };
     juce::ListBox folders;
     juce::TextButton add { tr ("Klasör ekle…") }, remove { tr ("Klasörü çıkar") },
         scan { tr ("Yeni / değişenleri tara") }, rescan { tr ("Tümünü yeniden tara") };
@@ -536,6 +583,199 @@ private:
     juce::Slider strip, track;
 };
 
+// Sesli Komut: on/off, the wake word, the microphone (its own input, apart from the recording device), sensitivity,
+// push-to-talk, the commands. the recogniser itself is set up in Bölüm 9 (Voice.h)
+class VoicePage : public SettingsPage
+{
+public:
+    VoicePage (Prefs& p, juce::AudioDeviceManager& dm, std::function<void()> changed)
+        : SettingsPage (tr ("Sesli Komut")), prefs (p), onChange (std::move (changed))
+    {
+        enabled.setButtonText (tr ("Sesli komutu etkinleştir (üst çubuktaki mikrofon da açar/kapatır)"));
+        enabled.setToggleState (prefs.voiceEnabled(), juce::dontSendNotification);
+        enabled.onClick = [this] { prefs.set ("voiceEnabled", enabled.getToggleState()); changedNow(); };
+
+        wake.setText (prefs.voiceWake(), juce::dontSendNotification);
+        wake.onTextChange = [this] { if (wake.getText().trim().isNotEmpty()) { prefs.set ("voiceWake", wake.getText().trim()); changedNow(); } };
+
+        mic.addItem (tr ("Varsayılan mikrofon"), 1);
+        {
+            // the listener opens the mic in Windows Audio (shared) mode, whatever the DAW's own device type is
+           #if JUCE_WINDOWS
+            std::unique_ptr<juce::AudioIODeviceType> shared (juce::AudioIODeviceType::createAudioIODeviceType_WASAPI (juce::WASAPIDeviceMode::shared));
+            if (shared != nullptr) shared->scanForDevices();
+            auto* type = shared != nullptr ? shared.get() : dm.getCurrentDeviceTypeObject();
+           #else
+            auto* type = dm.getCurrentDeviceTypeObject();
+           #endif
+            if (type != nullptr)
+            {
+                const auto names = type->getDeviceNames (true);
+                for (int i = 0; i < names.size(); ++i) mic.addItem (names[i], i + 2);
+            }
+        }
+        mic.setText (prefs.voiceMic().isEmpty() ? tr ("Varsayılan mikrofon") : prefs.voiceMic(), juce::dontSendNotification);
+        mic.onChange = [this] { prefs.set ("voiceMic", mic.getSelectedId() == 1 ? juce::String() : mic.getText()); changedNow(); };
+
+        sensitivity.setRange (0.0, 100.0, 1.0);
+        sensitivity.setTextValueSuffix (" %");
+        sensitivity.setValue (prefs.voiceSensitivity(), juce::dontSendNotification);
+        sensitivity.setTextBoxStyle (juce::Slider::TextBoxRight, false, 56, 22);
+        sensitivity.onValueChange = [this] { prefs.set ("voiceSensitivity", (int) sensitivity.getValue()); changedNow(); };
+
+        ptt.setButtonText (tr ("Bas-konuş: yalnızca F9 ya da mikrofon butonu basılıyken dinle"));
+        ptt.setToggleState (prefs.voicePushToTalk(), juce::dontSendNotification);
+        ptt.onClick = [this] { prefs.set ("voicePtt", ptt.getToggleState()); changedNow(); };
+
+        getBtn.setButtonText (tr ("Türkçe modeli indir (~40 MB)"));
+        getBtn.onClick = [this] { fetch(); };
+        status.setFont (Fonts::regular (12.5f));
+        status.setColour (juce::Label::textColourId, theme::text);
+        for (auto* c : std::initializer_list<juce::Component*> { &enabled, &wake, &mic, &sensitivity, &ptt, &getBtn, &status }) addAndMakeVisible (c);
+        updateStatus();
+    }
+
+    void updateStatus (const juce::String& extra = {})
+    {
+        const bool lib = voice::findLibrary().existsAsFile(), model = voice::findModel().isDirectory();
+        status.setText (extra.isNotEmpty() ? extra
+                        : (lib ? tr ("Tanıma motoru (Vosk): hazır") : tr ("Tanıma motoru (Vosk): yok"))
+                              + "   •   " + (model ? tr ("Türkçe model: hazır") : tr ("Türkçe model: yok")),
+                        juce::dontSendNotification);
+        getBtn.setEnabled (! downloading && (! model || ! lib));
+    }
+
+    void fetch()
+    {
+        downloading = true;
+        updateStatus (tr ("İndirme başlıyor…"));
+        juce::Component::SafePointer<VoicePage> safe (this);
+        voice::download ([safe] (double p, const juce::String& t)
+                         {
+                             if (safe != nullptr) safe->updateStatus (t + "  " + juce::String (juce::roundToInt (p * 100.0)) + " %");
+                         },
+                         [safe] (bool ok, juce::String why)
+                         {
+                             if (safe == nullptr) return;
+                             safe->downloading = false;
+                             safe->updateStatus();
+                             if (! ok) safe->updateStatus (tr ("İndirilemedi: ") + why);
+                             else safe->changedNow(); // the listener restarts with the model
+                         });
+    }
+
+    void resized() override
+    {
+        begin();
+        heading (tr ("Genel"));
+        enabled.setBounds (row (tr ("Sesli komut")).removeFromLeft (460));
+        wake.setBounds (row (tr ("Tetikleme kelimesi")).removeFromLeft (200));
+        note (tr ("Yalnız bu kelimeden sonra söylenen kısa cümle komut sayılır; kayıtta söyledikleriniz komut olarak algılanmaz."));
+        heading (tr ("Tanıma"));
+        status.setBounds (row (tr ("Durum")).removeFromLeft (520));
+        getBtn.setBounds (row ({}).removeFromLeft (240));
+        note (tr ("Çevrimdışı çalışır (Vosk, küçük Türkçe model); ses bilgisayardan çıkmaz. Kurulum paketi modeli içerir; yoksa buradan indirilir."));
+        heading (tr ("Dinleme"));
+        mic.setBounds (row (tr ("Mikrofon")).removeFromLeft (320));
+        note (tr ("Komut dinleme ayrı bir giriş akışıdır: kayıt aldığınız ses kartından bağımsız çalışır, kaydı etkilemez."));
+        sensitivity.setBounds (row (tr ("Duyarlılık")).removeFromLeft (320));
+        ptt.setBounds (row (tr ("Bas-konuş")).removeFromLeft (460));
+        heading (tr ("Komutlar"));
+        note (tr ("\"Maşallah, kaydı başlat\" · \"kaydı durdur\" · \"oynat\" · \"durdur\" · \"başa dön\" · \"son kaydı sil\" · "
+                  "\"15 saniye geri al\" · \"10 saniye ileri al\" · \"15 saniye geri al ve kaydı başlat\" · \"metronomu aç / kapat\" · "
+                  "\"sesi kıs / aç\" · \"kanalı sustur\" · \"geri al\". Sayılar rakamla ya da sözcükle (on beş) söylenebilir."), 64);
+    }
+
+private:
+    void changedNow() { if (onChange) onChange(); }
+
+    Prefs& prefs;
+    std::function<void()> onChange;
+    juce::ToggleButton enabled, ptt;
+    juce::TextEditor wake;
+    juce::ComboBox mic;
+    juce::Slider sensitivity { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
+    juce::TextButton getBtn;
+    juce::Label status;
+    bool downloading = false;
+};
+
+// Dosyalar / Kütüphane: the sample library folders (indexed by the sample browser), where recordings go, presets
+class FilesPage : public SettingsPage, private juce::ListBoxModel
+{
+public:
+    FilesPage (Prefs& p, std::function<void()> changed) : SettingsPage (tr ("Dosyalar / Kütüphane")), prefs (p), onChange (std::move (changed))
+    {
+        folders.setModel (this);
+        folders.setRowHeight (24);
+        add.onClick = [this]
+        {
+            chooser = std::make_unique<juce::FileChooser> (tr ("Kütüphane klasörü seç"), juce::File::getSpecialLocation (juce::File::userMusicDirectory));
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories, [this] (const juce::FileChooser& c)
+            {
+                const auto f = c.getResult();
+                if (! f.isDirectory()) return;
+                auto list = prefs.libraryFolders();
+                list.addIfNotAlreadyThere (f.getFullPathName());
+                prefs.setLibraryFolders (list);
+                folders.updateContent();
+                if (onChange) onChange();
+            });
+        };
+        remove.onClick = [this]
+        {
+            auto list = prefs.libraryFolders();
+            list.remove (folders.getSelectedRow());
+            prefs.setLibraryFolders (list);
+            folders.updateContent();
+            if (onChange) onChange();
+        };
+        recordings.onClick = [this]
+        {
+            chooser = std::make_unique<juce::FileChooser> (tr ("Kayıt klasörü seç"), juce::File::getSpecialLocation (juce::File::userDocumentsDirectory));
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories, [this] (const juce::FileChooser& c)
+            {
+                if (c.getResult().isDirectory()) { prefs.set ("recordFolder", c.getResult().getFullPathName()); repaint(); resized(); }
+            });
+        };
+        presets.onClick = [] { documentsFolder().createDirectory(); documentsFolder().revealToUser(); };
+        for (auto* c : std::initializer_list<juce::Component*> { &folders, &add, &remove, &recordings, &presets }) addAndMakeVisible (c);
+    }
+
+    void resized() override
+    {
+        begin();
+        heading (tr ("Sample kütüphanesi"));
+        folders.setBounds (row (tr ("Klasörler"), 140));
+        auto b = row ({});
+        add.setBounds (b.removeFromLeft (150));
+        b.removeFromLeft (8);
+        remove.setBounds (b.removeFromLeft (150));
+        note (tr ("Davul tarayıcısı bu klasörleri dizinler; kit / klasör adıyla hızlı arama yapılır."));
+        heading (tr ("Kayıtlar ve presetler"));
+        const auto rec = prefs.recordFolder();
+        recordings.setButtonText (rec.isEmpty() ? tr ("Proje klasörü / Recordings") : rec);
+        recordings.setBounds (row (tr ("Kayıt klasörü")).removeFromLeft (420));
+        presets.setBounds (row (tr ("Kanal presetleri")).removeFromLeft (220));
+    }
+
+private:
+    int getNumRows() override { return prefs.libraryFolders().size(); }
+    void paintListBoxItem (int r, juce::Graphics& g, int w, int h, bool selected) override
+    {
+        if (selected) { g.setColour (theme::accent.withAlpha (0.35f)); g.fillRect (0, 0, w, h); }
+        g.setColour (theme::text);
+        g.setFont (Fonts::regular (12.5f));
+        g.drawText (prefs.libraryFolders()[r], 8, 0, w - 16, h, juce::Justification::centredLeft, true);
+    }
+
+    Prefs& prefs;
+    std::function<void()> onChange;
+    juce::ListBox folders;
+    juce::TextButton add { tr ("Klasör ekle…") }, remove { tr ("Klasörü çıkar") }, recordings, presets { tr ("Preset klasörünü aç") };
+    std::unique_ptr<juce::FileChooser> chooser;
+};
+
 // the Settings window: categories on the left, the page on the right
 class SettingsView : public juce::Component, private juce::ListBoxModel
 {
@@ -544,10 +784,19 @@ public:
     {
         pages.add (new AudioPage (dm));
         pages.add (new GeneralPage (prefs, changed));
+        pages.add (new PluginPage (lib, prefs, changed));
         pages.add (new ShortcutPage (sc, changed));
-        pages.add (new PluginPage (lib));
         pages.add (new LookPage (prefs, changed));
-        for (auto* p : pages) addChildComponent (p);
+        pages.add (new VoicePage (prefs, dm, changed));
+        pages.add (new FilesPage (prefs, changed));
+        for (auto* p : pages)
+        {
+            auto* v = views.add (new juce::Viewport());
+            v->setViewedComponent (p, false);
+            v->setScrollBarsShown (true, false);
+            v->setScrollBarThickness (10);
+            addChildComponent (v);
+        }
         list.setModel (this);
         list.setRowHeight (34);
         list.setColour (juce::ListBox::backgroundColourId, theme::panel);
@@ -569,7 +818,15 @@ public:
     {
         auto r = getLocalBounds();
         list.setBounds (r.removeFromLeft (sideW).reduced (0, 12));
-        for (auto* p : pages) p->setBounds (r);
+        for (int i = 0; i < pages.size(); ++i) // a page taller than the window scrolls
+        {
+            auto* p = pages[i];
+            views[i]->setBounds (r);
+            const int w = r.getWidth() - views[i]->getScrollBarThickness();
+            p->setSize (w, r.getHeight());
+            const int need = p->contentHeight();
+            if (need > r.getHeight()) p->setSize (w, need);
+        }
     }
 
 private:
@@ -579,7 +836,7 @@ private:
 
     void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected) override
     {
-        static const char* names[] { "Ses", "Genel", "Klavye Kısayolları", "Plug-in'ler", "Görünüm" };
+        static const char* names[] { "Ses", "Genel", "Plug-in'ler", "Klavye Kısayolları", "Görünüm", "Sesli Komut", "Dosyalar / Kütüphane" };
         if (selected)
         {
             g.setColour (theme::accent);
@@ -587,16 +844,21 @@ private:
         }
         g.setColour (selected ? juce::Colours::white : theme::text);
         g.setFont (selected ? Fonts::medium (13.5f) : Fonts::regular (13.5f));
-        g.drawText (tr (names[juce::jlimit (0, 4, row)]), 22, 0, w - 30, h, juce::Justification::centredLeft);
+        g.drawText (tr (names[juce::jlimit (0, 6, row)]), 22, 0, w - 30, h, juce::Justification::centredLeft);
     }
 
     void selectedRowsChanged (int row) override
     {
-        for (int i = 0; i < pages.size(); ++i) pages[i]->setVisible (i == row);
+        for (int i = 0; i < pages.size(); ++i)
+        {
+            pages[i]->setVisible (true);
+            views[i]->setVisible (i == row);
+        }
     }
 
     juce::ListBox list;
     juce::OwnedArray<SettingsPage> pages;
+    juce::OwnedArray<juce::Viewport> views; // after pages: each shows one page, without owning it
 };
 
 struct SettingsWindow : juce::DocumentWindow

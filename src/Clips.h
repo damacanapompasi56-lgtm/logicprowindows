@@ -43,6 +43,7 @@ struct Clip
     double start = 0.0, offset = 0.0, length = 0.0;
     std::shared_ptr<const Source> orig; // the file's own audio, when src is a processed copy
     juce::String name;                  // empty = the file's name
+    juce::String tag;                   // analysis label ("128 BPM · F# min"), shown after the name
     juce::Colour colour { 0x00000000 }; // transparent = the track's colour
     double span = 0.0;                  // looped: total duration on the timeline; 0 = no loop
     double fadeIn = 0.0, fadeOut = 0.0, stretch = 1.0;
@@ -120,8 +121,8 @@ inline void mixClip (const Clip& c, float* const* out, int n, juce::int64 s0, do
     if (len < 1) return;
 
     const double startS = c.start * sampleRate, totalS = c.total() * sampleRate;
-    const int i0 = (int) juce::jmax<juce::int64> (0, (juce::int64) std::floor (startS) - s0);
-    const int i1 = (int) juce::jmin<juce::int64> (n, (juce::int64) std::ceil (startS + totalS) - s0);
+    const int i0 = (int) std::max<juce::int64> (0, (juce::int64) std::floor (startS) - s0);
+    const int i1 = (int) std::min<juce::int64> (n, (juce::int64) std::ceil (startS + totalS) - s0);
     if (i0 >= i1) return;
 
     const float gain = juce::Decibels::decibelsToGain (c.gainDb, -100.0f);

@@ -9,8 +9,7 @@ namespace preset
 {
     inline juce::File folder()
     {
-        return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
-                   .getChildFile (APP_NAME).getChildFile ("Kanal Presetleri");
+        return documentsFolder().getChildFile ("Kanal Presetleri");
     }
 
     inline juce::Array<juce::File> list()

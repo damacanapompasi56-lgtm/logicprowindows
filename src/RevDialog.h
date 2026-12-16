@@ -407,7 +407,7 @@ private:
         juce::String error;
         vst = library != nullptr ? engine.makeInsert (library->format, d, error, state) : nullptr;
         if (vst == nullptr)
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, d.name, error);
+            toast (d.name + tr (" yüklenemedi: ") + error, Toasts::error);
     }
 
     // the plug-in's own window, on top of this one and fully usable (this window is not modal)

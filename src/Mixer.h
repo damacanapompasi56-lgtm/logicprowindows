@@ -6,13 +6,17 @@
 #include "Lcd.h"
 #include "Perf.h"
 #include "StartPage.h"
+#include "About.h"
+#include "Library.h"
+#include "Voice.h"
+#include "Export.h"
 
 inline void addBusItems (juce::PopupMenu& menu, Engine& engine, Channel& channel, Channel* current,
                          std::function<void (Channel*)> pick)
 {
     for (auto* bus : engine.targetsFor (channel))
         menu.addItem (bus->name, true, bus == current, [pick, bus] { pick (bus); });
-    menu.addItem ("New Bus", [&engine, pick] { pick (&engine.add (true)); });
+    menu.addItem (tr ("Yeni bus"), [&engine, pick] { pick (&engine.add (true)); });
 }
 
 // empty: click for the bus menu. filled: drag = level, double-click = 0 dB, right-click = menu
@@ -76,7 +80,7 @@ private:
         {
             menu.addItem ("Pre Fader", true, send.pre, [this] { doc.flag (send.pre, true); changed(); });
             menu.addItem ("Post Fader", true, ! send.pre, [this] { doc.flag (send.pre, false); changed(); });
-            menu.addItem ("No Send", [this] { doc.route (engine, send.target, nullptr); changed(); });
+            menu.addItem (tr ("Send yok"), [this] { doc.route (engine, send.target, nullptr); changed(); });
             menu.addSeparator();
         }
         addBusItems (menu, engine, channel, send.target, [this] (Channel* bus)
@@ -177,7 +181,7 @@ public:
                 else if (actions->chooseInstrument) actions->chooseInstrument (channel, input);
             };
         }
-        output.setButtonText (master ? juce::String ("Device")
+        output.setButtonText (master ? juce::String (tr ("Aygıt"))
                                      : c.output != nullptr ? c.output->name : juce::String ("Master"));
         output.onClick = [this] { showOutputMenu(); };
 
@@ -195,7 +199,7 @@ public:
             mono.setIcon (icons::stereo (channel.mono));
         };
         invert.setButtonText (juce::String::fromUTF8 ("\xc3\x98"));
-        invert.setTooltip ("Phase invert");
+        invert.setTooltip (tr ("Fazı çevir"));
         invert.setClickingTogglesState (true);
         invert.setToggleState (c.invert, juce::dontSendNotification);
         invert.setColour (juce::TextButton::buttonOnColourId, theme::accent);
@@ -212,7 +216,7 @@ public:
         trackUndo (pan, [ch = &c] (double v) { ch->pan = (float) v; }, &c.touchPan);
 
         showGroup();
-        group.setTooltip ("Fader group");
+        group.setTooltip (tr ("Fader grubu"));
         group.onClick = [this] { showGroupMenu(); };
 
         fader.setSliderStyle (juce::Slider::LinearVertical);
@@ -262,8 +266,14 @@ public:
         arm.setClickingTogglesState (true);
         arm.setToggleState (c.armed, juce::dontSendNotification);
         arm.setColour (juce::TextButton::buttonOnColourId, theme::rec);
-        arm.setTooltip ("Record enable");
+        arm.setTooltip (tr ("Kayda hazırla"));
         arm.onClick = [this] { channel.armed = arm.getToggleState(); };
+        monitor.setClickingTogglesState (true);
+        monitor.setToggleState (c.monitor, juce::dontSendNotification);
+        monitor.setColour (juce::TextButton::buttonOnColourId, theme::amber);
+        monitor.setColour (juce::TextButton::textColourOnId, juce::Colour (0xff1c1c1c));
+        monitor.setTooltip (tr ("Girişi dinle (input monitoring)"));
+        monitor.onClick = [this] { channel.monitor = monitor.getToggleState(); };
         mute.onClick = [this] { flag (channel.mute, mute.getToggleState()); };
         solo.onClick = [this]
         {
@@ -278,7 +288,8 @@ public:
             for (auto* comp : std::initializer_list<juce::Component*> { &autoBtn, &solo, &mono, &invert, &group })
                 addAndMakeVisible (comp);
         if (track) addAndMakeVisible (arm);
-        for (auto* b : std::initializer_list<juce::Button*> { &input, &output, &arm, &mute, &solo, &mono, &invert, &group })
+        if (track && channel.kind == ChannelKind::audio) addAndMakeVisible (monitor);
+        for (auto* b : std::initializer_list<juce::Button*> { &input, &output, &arm, &monitor, &mute, &solo, &mono, &invert, &group })
             b->setWantsKeyboardFocus (false); // so Space and the other shortcuts stay with the window
         updateDb();
     }
@@ -324,11 +335,11 @@ public:
         resized();
     }
 
-    void setRowCounts (int fx, int sends)
+    void setRowCounts (int fx, int sendCount)
     {
-        if (fx == fxRows && sends == sendRows) return;
+        if (fx == fxRows && sendCount == sendRows) return;
         fxRows = fx;
-        sendRows = sends;
+        sendRows = sendCount;
         resized();
         repaint();
     }
@@ -340,7 +351,7 @@ public:
         bgCache = {};
         if (channel.kind == ChannelKind::instrument) input.setButtonText (instrumentName());
         else if (track) input.setButtonText (inputNames[juce::jlimit (0, 2, channel.inputSel.load())]);
-        output.setButtonText (master ? juce::String ("Device")
+        output.setButtonText (master ? juce::String (tr ("Aygıt"))
                                      : channel.output != nullptr ? channel.output->name : juce::String ("Master"));
         mono.setToggleState (channel.mono, juce::dontSendNotification);
         mono.setIcon (icons::stereo (channel.mono));
@@ -348,6 +359,7 @@ public:
         mute.setToggleState (channel.mute, juce::dontSendNotification);
         solo.setToggleState (channel.solo, juce::dontSendNotification);
         arm.setToggleState (channel.armed, juce::dontSendNotification);
+        monitor.setToggleState (channel.monitor, juce::dontSendNotification);
         if (! fader.isMouseButtonDown()) fader.setValue (dbOf (channel), juce::dontSendNotification);
         if (! pan.isMouseButtonDown()) pan.setValue (channel.pan, juce::dontSendNotification);
         showGroup();
@@ -450,9 +462,16 @@ public:
     // an image and reused; per frame only the EQ curve, the peak value and the meters are drawn on top
     void paint (juce::Graphics& g) override
     {
-        if (bgCache.isNull() || bgCache.getWidth() != getWidth() || bgCache.getHeight() != getHeight() || bgColour != channel.colour)
-            renderBackground();
-        g.drawImageAt (bgCache, 0, 0);
+        // the cache is kept at the screen's real pixel size (sharp at 125-200 %). while the window, the split bar or the
+        // strip width is being dragged the old picture is stretched; the real one is drawn once the size settles
+        const float pixelScale = g.getInternalContext().getPhysicalPixelScaleFactor();
+        const bool sizeChanged = bgSize != getLocalBounds().getBottomRight() || ! juce::approximatelyEqual (bgScale, pixelScale);
+        if (bgCache.isNull() || bgColour != channel.colour || (sizeChanged && ! resizeSettle().busy()))
+            renderBackground (pixelScale);
+        else if (sizeChanged)
+            resizeSettle().later (this);
+        g.setImageResamplingQuality (sizeChanged ? juce::Graphics::lowResamplingQuality : juce::Graphics::mediumResamplingQuality);
+        g.drawImage (bgCache, getLocalBounds().toFloat(), juce::RectanglePlacement::stretchToFit);
 
         if (! rows.eq.isEmpty()) // the EQ curve, as the Channel EQ window has it
         {
@@ -534,12 +553,20 @@ public:
         peakBox = d.withTrimmedLeft (2);
 
         auto ms = rows.ms;
-        if (track)
+        if (track) // M S I R as in Logic (instrument tracks: M S R)
         {
-            const int third = ms.getWidth() / 3;
-            mute.setBounds (ms.removeFromLeft (third).reduced (1, 0));
-            solo.setBounds (ms.removeFromLeft (third).reduced (1, 0));
-            arm.setBounds (ms.reduced (1, 0));
+            // joined into one bar (no gaps, inner edges square) so four letters fit even in a narrow strip
+            const bool withI = monitor.isVisible();
+            juce::Array<juce::TextButton*> row { &mute, &solo };
+            if (withI) row.add (&monitor);
+            row.add (&arm);
+            const int n = row.size();
+            for (int i = 0; i < n; ++i)
+            {
+                const int x0 = ms.getX() + ms.getWidth() * i / n, x1 = ms.getX() + ms.getWidth() * (i + 1) / n;
+                row[i]->setBounds (x0, ms.getY(), x1 - x0, ms.getHeight());
+                row[i]->setConnectedEdges ((i > 0 ? juce::Button::ConnectedOnLeft : 0) | (i < n - 1 ? juce::Button::ConnectedOnRight : 0));
+            }
         }
         else
         {
@@ -555,7 +582,7 @@ public:
         const int top = fader.getY() + juce::roundToInt (fader.getPositionOfValue (6.0));
         const int bottom = fader.getY() + juce::roundToInt (fader.getPositionOfValue (-60.0));
         meter = juce::Rectangle<int>::leftTopRightBottom (fader.getRight() + 4, top, fader.getRight() + 4 + meterW, bottom);
-        bgCache = {};
+        resizeSettle().touch(); // the background is redrawn once the size stops changing (see paint)
     }
 
 private:
@@ -574,11 +601,15 @@ private:
         g.drawHorizontalLine ((int) r.getBottom(), r.getX() + corner, r.getRight() - corner);
     }
 
-    void renderBackground()
+    void renderBackground (float pixelScale)
     {
         bgColour = channel.colour;
-        bgCache = juce::Image (juce::Image::ARGB, juce::jmax (1, getWidth()), juce::jmax (1, getHeight()), true);
+        bgScale = pixelScale;
+        bgSize = getLocalBounds().getBottomRight();
+        bgCache = juce::Image (juce::Image::ARGB, juce::jmax (1, juce::roundToInt ((float) getWidth() * pixelScale)),
+                               juce::jmax (1, juce::roundToInt ((float) getHeight() * pixelScale)), true);
         juce::Graphics g (bgCache);
+        g.addTransform (juce::AffineTransform::scale (pixelScale));
         const auto b = getLocalBounds();
 
         // body: graphite with a soft vertical gradient, a light left edge and a dark seam on the right
@@ -753,14 +784,14 @@ private:
 
     void showGroup()
     {
-        group.setButtonText (channel.group == 0 ? juce::String() : "Group " + juce::String (channel.group));
+        group.setButtonText (channel.group == 0 ? juce::String() : "Grup " + juce::String (channel.group));
     }
 
     void showGroupMenu()
     {
         juce::PopupMenu menu;
         for (int i = 0; i <= 8; ++i)
-            menu.addItem (i == 0 ? juce::String ("No Group") : "Group " + juce::String (i), true, channel.group == i,
+            menu.addItem (i == 0 ? juce::String (tr ("Grup yok")) : "Grup " + juce::String (i), true, channel.group == i,
                           [this, i] { channel.group = i; showGroup(); doc.touch(); });
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (group));
     }
@@ -826,7 +857,7 @@ private:
     const bool master, track;
     Doc& doc;
     juce::Label title;
-    juce::TextButton input, output, invert, mute { "M" }, solo { "S" }, arm { "R" }, group;
+    juce::TextButton input, output, invert, mute { "M" }, solo { "S" }, monitor { "I" }, arm { "R" }, group;
     IconButton mono { "Mono / Stereo", icons::stereo (false), juce::Colour (0xfff0a030) };
     AutoButton autoBtn { engine, doc, channel };
     std::vector<std::pair<Channel*, double>> gesture;
@@ -839,63 +870,42 @@ private:
     juce::Rectangle<int> scale, peakBox, meter;
     float level[2] { -60.0f, -60.0f }, hold[2] { -60.0f, -60.0f }, peakMax = -60.0f;
     std::tuple<int, int, int, int, bool> shownMeter;
-    juce::Image bgCache;   // the strip without its moving parts
+    juce::Image bgCache;   // the strip without its moving parts, at physical pixel size
     juce::Colour bgColour;
+    juce::Point<int> bgSize;
+    float bgScale = 1.0f;
+
+    // shared by all strips: notes when sizes last changed; 150 ms after the last change every waiting strip repaints once
+    struct ResizeSettle // no Timer member: it lives until static destruction, after JUCE has shut down
+    {
+        bool busy() const { return juce::Time::getMillisecondCounter() - last < 150; }
+        void touch() { last = juce::Time::getMillisecondCounter(); schedule(); }
+        void later (juce::Component* c) { waiting.addIfNotAlreadyThere (c); schedule(); }
+        void schedule()
+        {
+            if (pending) return;
+            pending = true;
+            juce::Timer::callAfterDelay (170, []
+            {
+                auto& s = resizeSettle();
+                s.pending = false;
+                if (s.busy()) { s.schedule(); return; }
+                const auto list = std::move (s.waiting);
+                s.waiting.clear();
+                for (auto& c : list) if (c != nullptr) c->repaint();
+            });
+        }
+        juce::uint32 last = 0;
+        bool pending = false;
+        juce::Array<juce::Component::SafePointer<juce::Component>> waiting;
+    };
+    static ResizeSettle& resizeSettle() { static ResizeSettle s; return s; }
     static constexpr int meterW = 11;
     int shownPeak = 0;
     juce::int64 shownEq = -1;
     std::vector<juce::String> slotStates;
     int age[2] { 0, 0 };
     bool clipped = false;
-};
-
-// offline render of the master output to a WAV file, on a background thread with a progress window
-struct Bounce : juce::ThreadWithProgressWindow
-{
-    Bounce (Engine& e, juce::File f, int b, double r, double t, std::function<void (juce::String)> d)
-        : ThreadWithProgressWindow ("Bounce", true, true), engine (e), file (std::move (f)), bits (b), rate (r),
-          tail (t), done (std::move (d)) {}
-
-    ~Bounce() override { stopThread (5000); }
-
-    void run() override
-    {
-        file.deleteFile(); // the output stream would append to an existing file
-        juce::WavAudioFormat wav;
-        std::unique_ptr<juce::FileOutputStream> stream (file.createOutputStream());
-        std::unique_ptr<juce::AudioFormatWriter> writer;
-        if (stream != nullptr)
-            writer.reset (wav.createWriterFor (stream.get(), rate, 2, bits, {}, 0)); // 32 bit = float
-        if (writer == nullptr)
-        {
-            error = "Cannot write " + file.getFullPathName();
-            return;
-        }
-        stream.release(); // the writer owns it now
-
-        const auto total = (juce::int64) std::ceil (juce::jmax (engine.lengthSeconds() + tail, engine.fxEndSeconds()) * rate);
-        juce::AudioBuffer<float> block (2, 512);
-        for (juce::int64 pos = 0; pos < total && ! threadShouldExit(); pos += 512)
-        {
-            const int n = (int) juce::jmin<juce::int64> (512, total - pos);
-            engine.renderOffline (block, n);
-            writer->writeFromAudioSampleBuffer (block, 0, n);
-            setProgress ((double) pos / (double) total);
-        }
-    }
-
-    void threadComplete (bool cancelled) override
-    {
-        if (cancelled) file.deleteFile();
-        done (cancelled ? juce::String() : error);
-    }
-
-    Engine& engine;
-    juce::File file;
-    int bits;
-    double rate, tail;
-    std::function<void (juce::String)> done;
-    juce::String error;
 };
 
 // the row names on the left of the mixer, lined up with the strips
@@ -1158,7 +1168,7 @@ struct SplitBar : juce::Component
 
 // the main window's content: menu bar model, control bar (views, tools, transport, LCD), the Tracks area and the
 // mixer (alone or split, Studio One style), and the status bar
-class Mixer : public juce::Component, public juce::MenuBarModel, private juce::Timer
+class Mixer : public juce::Component, public juce::MenuBarModel, public juce::DragAndDropContainer, private juce::Timer
 {
 public:
     Mixer()
@@ -1170,10 +1180,21 @@ public:
         tapBtn.onClick = [this] { time.tap(); };
         mixerBtn.onClick = [this] { perform (cmdToggleMixer); };
         tracksBtn.onClick = [this] { perform (cmdToggleTracks); };
+        browserBtn.onClick = [this] { showBrowser = ! showBrowser; browserBtn.setToggleState (showBrowser, juce::dontSendNotification); resized(); };
+        browserBtn.setTooltip (tr ("Sample tarayıcı"));
+        browserBtn.setToggleState (showBrowser, juce::dontSendNotification);
+        browserPanel.onPreview = [this] (const juce::File& f)
+        {
+            if (auto src = engine.readSource (f))
+                engine.playPreview (std::make_shared<juce::AudioBuffer<float>> (src->audio), src->rate);
+        };
         pointerBtn.onClick = [this] { setTool (Timeline::pointer); };
         cutBtn.onClick = [this] { setTool (Timeline::scissors); };
 
         metro.setTooltip ("Metronom");
+        cycleBtn.setTooltip (tr ("Cycle: aralığı tekrar çal (Shift+C). Aralık: cetvelin üst şeridinde sürükleyin"));
+        cycleBtn.onClick = [this] { timeline.toggleCycle(); };
+        timeline.onCycle = [this] { cycleBtn.setToggleState (engine.cycle, juce::dontSendNotification); };
         tapBtn.setTooltip ("Tap Tempo");
         tracksBtn.setTooltip ("Tracks");
         mixerBtn.setTooltip ("Mixer");
@@ -1192,6 +1213,7 @@ public:
         metro.setConnectedEdges (juce::Button::ConnectedOnLeft);
 
         time.onTempo = [this] (double v) { setTempo (v); };
+        timeline.onTempo = [this] (double v) { setTempo (v); };
         time.onMenu = [this] (juce::Component& c) { showLcdMenu (c); };
 
         timeline.onSnap = [this] (int id) { setSnapId (id); };
@@ -1208,8 +1230,9 @@ public:
         setupActions();
         setTool (Timeline::pointer);
 
-        for (auto* c : std::initializer_list<juce::Component*> { &tracksBtn, &mixerBtn, &pointerBtn, &cutBtn, &play, &stop,
-                                                                  &record, &metro, &time, &tapBtn, &perf, &scanBar })
+        addChildComponent (browserPanel);
+        for (auto* c : std::initializer_list<juce::Component*> { &browserBtn, &tracksBtn, &mixerBtn, &pointerBtn, &cutBtn, &play, &stop,
+                                                                  &record, &metro, &cycleBtn, &time, &tapBtn, &micBtn, &perf, &scanBar })
         {
             c->setWantsKeyboardFocus (false); // so Space and the other shortcuts stay with the window
             addAndMakeVisible (c);
@@ -1245,7 +1268,11 @@ public:
         juce::Desktop::getInstance().setGlobalScaleFactor ((float) juce::jlimit (50, 200, prefs.uiScale()) / 100.0f);
         setSnapId (prefs.defaultSnap());
         mixerPanel.setStripWidth (prefs.stripWidth());
+        engine.sandboxed = prefs.sandboxPlugins();
         applySignature();
+        Toasts::get().host = this; // short notices at the bottom of the window
+        setupVoice();
+        tooltips.setOpaque (false); // glass tooltips with round corners
 
         // the start page covers everything until a project is chosen
         startPage.onNew = [this] (const juce::String& t) { newProject (t); hideStartPage(); };
@@ -1260,6 +1287,8 @@ public:
             later ([this, demo] { timeline.demo (demo); }); // for screenshots: a generated region and a dialog
         if (const auto page = juce::SystemStats::getEnvironmentVariable ("MIXDESK_SETTINGS", {}); page.isNotEmpty())
             later ([this, p = page.getIntValue()] { showSettings (p); }); // for screenshots
+        if (juce::SystemStats::getEnvironmentVariable ("MIXDESK_EXPORT", {}).isNotEmpty())
+            juce::Timer::callAfterDelay (1500, [safe = juce::Component::SafePointer<Mixer> (this)] { if (safe != nullptr) safe->askBounce(); }); // for screenshots
 
         setWantsKeyboardFocus (true);
         addMouseListener (this, true); // so a click anywhere gives the shortcuts a focus to bubble from
@@ -1269,10 +1298,15 @@ public:
         rebuild();
         startTimerHz (30);
         later ([this] { grabKeyboardFocus(); });
+        if (crash::takePending()) // the last session ended in a crash: say where the report is
+            later ([] { toast (tr ("Önceki oturum beklenmedik şekilde kapandı. Ayrıntılar: ") + crash::logFile().getFullPathName(),
+                               Toasts::warning); });
     }
 
     ~Mixer() override
     {
+        Toasts::get().clear();
+        if (exportWindow != nullptr) delete exportWindow.getComponent(); // stops a running export before the engine goes
         devices.removeMidiInputDeviceCallback ({}, &engine.liveMidi);
         settingsWindow.reset(); // its pages use `devices`, the library and the shortcuts
         devices.removeAudioCallback (&engine);
@@ -1338,7 +1372,7 @@ public:
             add (tr ("Farklı kaydet…"), cmdSaveAs);
             m.addSeparator();
             add (tr ("Ses içe aktar…"), cmdImport);
-            add (tr ("Bounce…"), cmdBounce);
+            add (tr ("Export…"), cmdBounce);
         }
         else if (index == 2)
         {
@@ -1371,6 +1405,129 @@ public:
     {
         if (id >= recentBase) openFile (recent.getFile (id - recentBase));
         else perform (id);
+    }
+
+    // push-to-talk: F9 held
+    bool keyStateChanged (bool) override
+    {
+        if (prefs.voicePushToTalk() && voice.running())
+        {
+            const bool down = juce::KeyPress::isKeyCurrentlyDown (juce::KeyPress::F9Key);
+            if (down != pttKey) { pttKey = down; voice.talk (down); micBtn.setToggleState (down || voice.running(), juce::dontSendNotification); }
+        }
+        return false;
+    }
+
+    // --- voice commands (Bölüm 9) ---
+    void setupVoice()
+    {
+        micBtn.setClickingTogglesState (false);
+        micBtn.onClick = [this]
+        {
+            if (prefs.voicePushToTalk() && voice.running()) return; // held = talk, see onStateChange
+            prefs.set ("voiceEnabled", ! voice.running());
+            applyVoice();
+        };
+        micBtn.onStateChange = [this]
+        {
+            if (prefs.voicePushToTalk() && voice.running()) voice.talk (micBtn.isDown());
+        };
+        voice.onStateChange = [this] { updateMic(); };
+        voice.onWake = [this] { cue (false); toast (tr ("Dinliyorum…")); };
+        voice.onCommand = [this] (const voice::Command& c, const juce::String& heard) { runVoice (c, heard); };
+        applyVoice();
+    }
+
+    void applyVoice()
+    {
+        if (prefs.voiceEnabled()) voice.start(); else voice.stop();
+        updateMic();
+        if (prefs.voiceEnabled() && ! voice.running()) toast (tr ("Sesli komut: ") + voice.stateText(), Toasts::error);
+    }
+
+    void updateMic()
+    {
+        micBtn.setToggleState (voice.state() == VoiceControl::State::listening, juce::dontSendNotification);
+        micBtn.setTooltip (tr ("Sesli komut — ") + voice.stateText()
+                           + (prefs.voicePushToTalk() ? tr ("\nBas-konuş: butonu ya da F9'u basılı tutun") : juce::String()));
+    }
+
+    // a short two-tone beep through the preview voice: rising = heard, falling = done
+    void cue (bool done)
+    {
+        const double rate = 44100.0;
+        auto b = std::make_shared<juce::AudioBuffer<float>> (2, (int) (rate * 0.16));
+        for (int i = 0; i < b->getNumSamples(); ++i)
+        {
+            const bool second = i > b->getNumSamples() / 2;
+            const double f = (second != done) ? 1320.0 : 880.0;
+            const float env = 0.18f * std::sin (juce::MathConstants<float>::pi * (float) (i % (b->getNumSamples() / 2)) / (float) (b->getNumSamples() / 2));
+            const float v = env * (float) std::sin (2.0 * juce::MathConstants<double>::pi * f * i / rate);
+            b->setSample (0, i, v);
+            b->setSample (1, i, v);
+        }
+        engine.playPreview (b, rate);
+    }
+
+    void runVoice (const voice::Command& c, const juce::String& heard)
+    {
+        using K = voice::Command;
+        juce::ignoreUnused (heard);
+        const double pos = engine.position.load();
+        switch (c.kind)
+        {
+            case K::recordStart:   if (! engine.recording) recordPressed(); break;
+            case K::recordStop:    if (engine.recording) finishRecord(); break;
+            case K::play:          if (! engine.playing) engine.play(); break;
+            case K::stop:          if (engine.recording) finishRecord(); else if (engine.playing) engine.stopOrRewind(); break;
+            case K::home:          engine.locate (0.0); break;
+            case K::back:          engine.locate (juce::jmax (0.0, pos - c.seconds)); break;
+            case K::forward:       engine.locate (pos + c.seconds); break;
+            case K::backAndRecord:
+                if (engine.recording) finishRecord();
+                if (engine.playing) engine.stopOrRewind();
+                engine.locate (juce::jmax (0.0, pos - c.seconds));
+                recordPressed();
+                break;
+            case K::deleteLast:
+            {
+                if (engine.recording) finishRecord();
+                Doc::Lists lists;
+                for (auto& [ch, id] : lastTakes)
+                {
+                    bool live = false;
+                    for (auto& t : engine.tracks) live = live || t.get() == ch;
+                    if (! live) continue;
+                    auto list = engine.getClips (*ch);
+                    const auto before = list.size();
+                    list.erase (std::remove_if (list.begin(), list.end(), [id = id] (const Clip& x) { return x.id == id; }), list.end());
+                    if (list.size() != before) lists.emplace_back (ch, std::move (list));
+                }
+                lastTakes.clear();
+                if (lists.empty()) { toast (tr ("Silinecek kayıt yok")); return; }
+                doc.setClipLists (engine, std::move (lists));
+                timeline.reloadClips();
+                break;
+            }
+            case K::metroOn:
+            case K::metroOff:
+                engine.metronome = c.kind == K::metroOn;
+                metro.setToggleState (engine.metronome, juce::dontSendNotification);
+                break;
+            case K::volumeDown:
+            case K::volumeUp:
+                engine.master.gain = juce::jlimit (0.0f, 4.0f, engine.master.gain.load() * juce::Decibels::decibelsToGain (c.kind == K::volumeUp ? 3.0f : -3.0f));
+                refreshViews();
+                break;
+            case K::mute:
+                if (auto* ch = timeline.focusedChannel()) { ch->mute = true; refreshViews(); }
+                else { toast (tr ("Susturulacak kanal seçili değil")); return; }
+                break;
+            case K::undo:          perform (cmdUndo); break;
+            case K::none:          return;
+        }
+        cue (true);
+        toast (tr ("Sesli komut: ") + voice::describe (c));
     }
 
     bool keyPressed (const juce::KeyPress& k) override
@@ -1418,29 +1575,36 @@ public:
 
         const int bh = 30;
         auto fit = [bh] (juce::Rectangle<int> a) { return a.withSizeKeepingCentre (a.getWidth(), bh); };
+        browserBtn.setBounds (fit (bar.removeFromLeft (38)));
+        bar.removeFromLeft (8);
         tracksBtn.setBounds (fit (bar.removeFromLeft (38)));
         mixerBtn.setBounds (fit (bar.removeFromLeft (38)));
         bar.removeFromLeft (12);
         pointerBtn.setBounds (fit (bar.removeFromLeft (38)));
         cutBtn.setBounds (fit (bar.removeFromLeft (38)));
 
-        auto centre = juce::Rectangle<int> (0, bar.getY(), 4 * 40 + 12 + 380 + 8 + 34, bar.getHeight())
+        auto centre = juce::Rectangle<int> (0, bar.getY(), 5 * 40 + 12 + 380 + 8 + 34 + 6 + 34, bar.getHeight())
                           .withCentre ({ getWidth() / 2, bar.getCentreY() });
         play.setBounds (fit (centre.removeFromLeft (40)));
         stop.setBounds (fit (centre.removeFromLeft (40)));
         record.setBounds (fit (centre.removeFromLeft (40)));
         metro.setBounds (fit (centre.removeFromLeft (40)));
+        cycleBtn.setBounds (fit (centre.removeFromLeft (40)));
         centre.removeFromLeft (12);
         time.setBounds (centre.removeFromLeft (380).withSizeKeepingCentre (380, 40));
         centre.removeFromLeft (8);
         tapBtn.setBounds (fit (centre.removeFromLeft (34)));
+        centre.removeFromLeft (6);
+        micBtn.setBounds (fit (centre.removeFromLeft (34)));
 
         perf.setBounds (status.reduced (6, 3).removeFromLeft (400));
         scanBar.setBounds (status.reduced (6, 5).removeFromRight (520));
         startPage.setBounds (getLocalBounds());
 
-        // Tracks on top, the mixer below (Studio One style); either can have the whole area
+        // the sample browser on the left (FL Studio style), then Tracks on top, the mixer below (Studio One style)
         auto area = r;
+        browserPanel.setVisible (showBrowser);
+        if (showBrowser) browserPanel.setBounds (area.removeFromLeft (juce::jlimit (220, 340, getWidth() / 5)));
         timeline.setVisible (showTracks);
         mixerPanel.setVisible (showMixer);
         split.setVisible (showTracks && showMixer);
@@ -1489,6 +1653,7 @@ private:
             case cmdToolCut:      setTool (Timeline::scissors); break;
             case cmdTap:          time.tap(); break;
             case cmdMetronome:    metro.triggerClick(); break;
+            case cmdCycle:        timeline.toggleCycle(); break;
             case cmdSettings:     showSettings(); break;
             case cmdAbout:        showAbout(); break;
             case cmdStartPage:    guard ([this] { showStartPage(); }); break;
@@ -1504,6 +1669,8 @@ public:
         dropViews();
         doc.clear();
         engine.clear();
+        engine.cycle = false;
+        engine.cycleStart = engine.cycleEnd = 0.0;
         applySignature();
         applyTemplate (templateName);
         for (auto& c : engine.tracks) c->height = prefs.trackHeight();
@@ -1661,19 +1828,26 @@ private:
                     if (safe == nullptr || ! safe->engine.owns (ch)) return;
                     if (made == nullptr)
                     {
-                        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, name, error);
+                        toast (name + tr (" yüklenemedi: ") + error, Toasts::error); // the channel keeps what it had
                         return;
                     }
-                    safe->retired.push_back (safe->engine.setInstrument (*ch, std::move (made)));
+                    crash::note (tr ("Enstrüman takılıyor: ") + name + tr (" → ") + ch->name);
+                    safe->retire (safe->engine.setInstrument (*ch, std::move (made)));
                     safe->doc.touch();
                     safe->refreshViews();
-                    if (ch->instrument != nullptr && ch->instrument->plugin->hasEditor()) safe->actions.showInstrument (*ch);
+                    // the window opens after this event, so a slow or failing editor never runs inside the load callback
+                    juce::MessageManager::callAsync ([safe, ch]
+                    {
+                        if (safe == nullptr || ! safe->engine.owns (ch)) return;
+                        if (auto& i = ch->instrument; i != nullptr && i->plugin != nullptr && ! i->crashed && i->plugin->hasEditor())
+                            safe->actions.showInstrument (*ch);
+                    });
                 });
             },
             [safe, ch = &c]
             {
                 if (safe == nullptr) return;
-                safe->retired.push_back (safe->engine.setInstrument (*ch, nullptr));
+                safe->retire (safe->engine.setInstrument (*ch, nullptr));
                 safe->doc.touch();
                 safe->refreshViews();
             });
@@ -1828,14 +2002,9 @@ private:
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target));
     }
 
-    void showAbout()
-    {
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::NoIcon, APP_NAME,
-            juce::String (APP_NAME) + " " + APP_VERSION + "\n" + tr ("Kişisel miks odaklı DAW (C++ / JUCE).\n\nYazı tipi: ")
-                + (Fonts::available() ? "SF Pro (" + Fonts::describe().joinIntoString (", ") + ")" : tr ("sistem")));
-    }
+    void showAbout() { AboutView::show (this); }
 
-    // --- saving, bounce, recording ---
+    // --- saving, export, recording ---
 
     void save (bool saveAs, std::function<void()> then = {})
     {
@@ -1883,70 +2052,48 @@ private:
                                            : projectFile.getParentDirectory();
     }
 
+    // File > Export…: the Export window; the render runs offline at the chosen rate, then the device takes over again
     void askBounce()
     {
         if (engine.lengthSeconds() <= 0.0)
         {
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Bounce",
-                                                    tr ("Önce bir kanala ses yükleyin."));
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Export", tr ("Önce bir kanala ses yükleyin."));
             return;
         }
+        if (exportWindow != nullptr) { exportWindow->toFront (true); return; }
 
         auto* device = devices.getCurrentAudioDevice();
-        const double deviceRate = device != nullptr ? device->getCurrentSampleRate() : 48000.0;
-        int rateIndex = 1;
-        for (int i = 0; i < 4; ++i)
-            if (std::abs (rates[i] - deviceRate) < 1.0) rateIndex = i;
-
-        auto* w = new juce::AlertWindow ("Bounce", tr ("Master çıkışı WAV dosyasına"), juce::MessageBoxIconType::NoIcon, this);
-        w->addComboBox ("bits", { "24-bit", "32-bit float" }, "Bit depth");
-        w->addComboBox ("rate", { "44100", "48000", "88200", "96000" }, tr ("Örnekleme hızı (Hz)"));
-        w->addComboBox ("tail", { "0 s", "2 s", "5 s", "10 s" }, tr ("Son sesten sonra kuyruk"));
-        w->getComboBoxComponent ("bits")->setSelectedItemIndex (0);
-        w->getComboBoxComponent ("rate")->setSelectedItemIndex (rateIndex);
-        w->getComboBoxComponent ("tail")->setSelectedItemIndex (1);
-        w->addButton ("Bounce", 1, juce::KeyPress (juce::KeyPress::returnKey));
-        w->addButton (tr ("Vazgeç"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
-        w->enterModalState (true, juce::ModalCallbackFunction::create ([this, w] (int r)
-        {
-            if (r != 1) return;
-            static const double tails[] { 0.0, 2.0, 5.0, 10.0 };
-            const int bits = w->getComboBoxComponent ("bits")->getSelectedItemIndex() == 1 ? 32 : 24;
-            const double rate = rates[juce::jlimit (0, 3, w->getComboBoxComponent ("rate")->getSelectedItemIndex())];
-            const double tail = tails[juce::jlimit (0, 3, w->getComboBoxComponent ("tail")->getSelectedItemIndex())];
-            chooseBounceFile (bits, rate, tail);
-        }), true);
-    }
-
-    void chooseBounceFile (int bits, double rate, double tail)
-    {
+        ExportView::Ranges r;
+        r.projectEnd = juce::jmax (engine.lengthSeconds(), engine.fxEndSeconds());
+        r.sel = timeline.selectionSpan (r.selStart, r.selEnd);
+        r.cycle = engine.cycleValid();
+        r.cycleStart = engine.cycleStart;
+        r.cycleEnd = engine.cycleEnd;
         const auto name = projectFile == juce::File() ? juce::String ("Mixdown") : projectFile.getFileNameWithoutExtension();
-        chooser = std::make_unique<juce::FileChooser> ("Bounce", startFolder().getChildFile (name + ".wav"), "*.wav");
-        chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
-                                  | juce::FileBrowserComponent::warnAboutOverwriting,
-                              [this, bits, rate, tail] (const juce::FileChooser& fc)
-                              {
-                                  if (fc.getResult() != juce::File())
-                                      runBounce (fc.getResult().withFileExtension ("wav"), bits, rate, tail);
-                              });
+        auto* view = new ExportView (name, startFolder(), device != nullptr ? device->getCurrentSampleRate() : 48000.0, r);
+        juce::Component::SafePointer<ExportView> safeView (view);
+        view->onStart = [this, safeView] (const exporter::Settings& s)
+        {
+            if (safeView == nullptr || exporting) return;
+            if (engine.playing) engine.stopOrRewind();
+            exporting = true;
+            engine.flushSwaps();
+            devices.removeAudioCallback (&engine); // the render runs offline, at the chosen rate
+            engine.prepare (s.rate, 512);
+            engine.startOffline (s.start);
+            safeView->run (engine, s, [this] (juce::String) { endExport(); });
+        };
+        view->onCancel = [this] { endExport(); };
+        exportWindow = new ToolWindow ("Export", view);
     }
 
-    void runBounce (const juce::File& file, int bits, double rate, double tail)
+    void endExport()
     {
-        engine.flushSwaps();
-        devices.removeAudioCallback (&engine); // the render runs offline, at the chosen rate
-        engine.prepare (rate, 512);
-        engine.startOffline();
-
-        bounce = std::make_unique<Bounce> (engine, file, bits, rate, tail, [this] (juce::String error)
-        {
-            engine.playing = false;
-            devices.addAudioCallback (&engine); // prepares the engine for the device again
-            engine.stopOrRewind();
-            if (error.isNotEmpty())
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Bounce başarısız"), error);
-        });
-        bounce->launchThread();
+        if (! exporting) return;
+        exporting = false;
+        engine.playing = false;
+        devices.addAudioCallback (&engine); // prepares the engine for the device again
+        engine.stopOrRewind();
     }
 
 public:
@@ -2003,8 +2150,9 @@ private:
             return;
         }
 
-        const auto folder = projectFile == juce::File()
-                                ? juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile (juce::String (APP_NAME) + "/Recordings")
+        const auto folder = prefs.recordFolder().isNotEmpty() ? juce::File (prefs.recordFolder()) // Ayarlar > Dosyalar
+                          : projectFile == juce::File()
+                                ? documentsFolder().getChildFile ("Recordings")
                                 : projectFile.getParentDirectory().getChildFile ("Recordings");
         if (! engine.startRecord (folder))
             info (tr ("Kayıt dosyası oluşturulamadı: ") + folder.getFullPathName());
@@ -2014,6 +2162,7 @@ private:
     void finishRecord()
     {
         const auto takes = engine.endRecord();
+        lastTakes.clear();
 
         // what was recorded arrived late by the device latency, so the regions move earlier by that much
         auto* device = devices.getCurrentAudioDevice();
@@ -2039,6 +2188,7 @@ private:
 
             auto list = engine.getClips (*take.channel);
             list.push_back (clip);
+            lastTakes.emplace_back (take.channel, clip.id); // "son kaydı sil"
             lists.emplace_back (take.channel, std::move (list));
         }
 
@@ -2058,6 +2208,14 @@ private:
                     updateToolTips();
                     setSnapId (prefs.defaultSnap());
                     mixerPanel.setStripWidth (prefs.stripWidth());
+                    engine.sandboxed = prefs.sandboxPlugins();
+                    if (const auto folders = prefs.libraryFolders().joinIntoString ("|"); folders != shownFolders)
+                    {
+                        shownFolders = folders;
+                        browserPanel.refresh();
+                    }
+                    if (const auto v = voiceConfig(); v != shownVoice) { shownVoice = v; applyVoice(); }
+                    voice.setSensitivity (prefs.voiceSensitivity());
                 });
             }));
         if (page >= 0) static_cast<SettingsView*> (settingsWindow->getContentComponent())->show (page);
@@ -2069,6 +2227,7 @@ private:
     {
         mixerPanel.tick();
         engine.service(); // plug-ins that were taken out: swapped once they have faded
+        if (! retired.empty()) closeRetired();
         if (engine.takeEdited()) doc.touch(); // changes made in a plug-in's own window
         if (++ticks % 15 == 0 && engine.refreshFx()) // twice a second: Event FX changes into their regions
         {
@@ -2085,8 +2244,10 @@ private:
         if (const auto name = engine.takeCrashed(); name.isNotEmpty())
         {
             mixerPanel.refreshAll();
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Plug-in kapatıldı"),
-                                                    name + tr (" hata verdi ve kapatıldı. Kaydedip yeniden başlatın."));
+            crash::note (tr ("Plug-in kapatıldı: ") + name);
+            toast (name + (engine.sandboxed ? tr (" yanıt vermiyor; plug-in kapatıldı, program çalışmaya devam ediyor.")
+                                            : tr (" hata verdi ve kapatıldı. Projeyi kaydedip programı yeniden başlatın.")),
+                   Toasts::error);
         }
 
         if (showTracks) timeline.tick();
@@ -2095,6 +2256,7 @@ private:
         play.setToggleState (engine.playing, juce::dontSendNotification);
         record.setToggleState (engine.recording, juce::dontSendNotification);
         metro.setToggleState (engine.metronome, juce::dontSendNotification);
+        cycleBtn.setToggleState (engine.cycle, juce::dontSendNotification);
 
         const auto title = juce::String (APP_NAME) + " - " + (projectFile == juce::File() ? tr ("Adsız")
                                                                                            : projectFile.getFileNameWithoutExtension())
@@ -2106,7 +2268,6 @@ private:
         }
     }
 
-    static constexpr double rates[] { 44100.0, 48000.0, 88200.0, 96000.0 };
     static constexpr int numSigs = 15;
     static constexpr int sigs[numSigs][2] { { 2, 4 }, { 3, 4 }, { 4, 4 }, { 5, 4 }, { 6, 4 }, { 7, 4 }, { 3, 8 }, { 5, 8 },
                                             { 6, 8 }, { 7, 8 }, { 9, 8 }, { 12, 8 }, { 2, 2 }, { 3, 2 }, { 4, 2 } };
@@ -2128,21 +2289,56 @@ private:
         stop { tr ("Durdur"), icons::stop(), juce::Colour (0xffd8dde3) },
         record { tr ("Kayıt"), icons::record(), juce::Colour (0xffe8484a) },
         metro { "Metronom", icons::metronome(), juce::Colour (0xfff0a030) },
+        cycleBtn { "Cycle", icons::cycle(), juce::Colour (0xfff0b030) },
         tapBtn { "Tap Tempo", icons::tap(), juce::Colour (0xfff0a030) };
     Lcd time { engine };
     PerfPanel perf { engine, devices };
     juce::ProgressBar scanBar { library.progress }; // plug-in scan, shown only while it runs
-    bool showTracks = true, showMixer = false;
+    bool showTracks = true, showMixer = false, showBrowser = true;
     double mixerShare = 0.45;
     int ticks = 0;
     juce::RecentlyOpenedFilesList recent; // before the start page, which lists it
     Prefs prefs;
+    SoundBrowser browserPanel { prefs };
+    juce::String shownFolders { prefs.libraryFolders().joinIntoString ("|") };
+    IconButton browserBtn { tr ("Tarayıcı"), icons::browser(), juce::Colour (0xff5aa8ff) };
+    IconButton micBtn { tr ("Sesli komut"), icons::mic(), juce::Colour (0xff4cd07d) };
+    VoiceControl voice { prefs };
+    std::vector<std::pair<Channel*, int>> lastTakes; // the regions of the last recording
+    bool pttKey = false;
+    juce::String voiceConfig() const
+    {
+        return juce::String ((int) prefs.voiceEnabled()) + "|" + prefs.voiceWake() + "|" + prefs.voiceMic() + "|" + juce::String ((int) prefs.voicePushToTalk());
+    }
+    juce::String shownVoice { voiceConfig() };
     StartPage startPage { recent, devices };
     std::unique_ptr<SettingsWindow> settingsWindow;
     juce::TooltipWindow tooltips { this };
     juce::File projectFile;
     juce::String shownTitle;
     std::unique_ptr<juce::FileChooser> chooser;
-    std::vector<std::unique_ptr<Insert>> retired; // instruments that were replaced (their windows may still be referenced)
-    std::unique_ptr<Bounce> bounce;     // last: stops its thread before anything it uses goes away
+    // instruments that were replaced: kept a few seconds (a window or callback may still point at them), then closed.
+    // in protected mode closing one also ends its process
+    struct Retired { juce::uint32 since; std::unique_ptr<Insert> insert; };
+    std::vector<Retired> retired;
+
+    void retire (std::unique_ptr<Insert> old)
+    {
+        if (old != nullptr) retired.push_back ({ juce::Time::getMillisecondCounter(), std::move (old) });
+    }
+
+    void closeRetired()
+    {
+        const auto now = juce::Time::getMillisecondCounter();
+        for (size_t i = 0; i < retired.size();)
+        {
+            if (now - retired[i].since < 3000) { ++i; continue; }
+            auto old = std::move (retired[i].insert);
+            retired.erase (retired.begin() + (std::ptrdiff_t) i);
+            if (old->sandbox == nullptr && ! crash::guarded (tr ("Eski enstrüman kapatılıyor"), [&] { old->window.reset(); old->plugin.reset(); }))
+                crash::abandon (old->plugin); // its own teardown crashed: leave what is left alone
+        }
+    }
+    juce::Component::SafePointer<ToolWindow> exportWindow; // its job stops when it closes (see ~Mixer)
+    bool exporting = false;
 };

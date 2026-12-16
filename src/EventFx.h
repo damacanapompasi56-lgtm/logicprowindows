@@ -195,7 +195,7 @@ private:
             if (safe == nullptr) return;
             if (made == nullptr)
             {
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, name, error);
+                toast (name + tr (" yüklenemedi: ") + error, Toasts::error);
                 return;
             }
             safe->engine.fxExchange (safe->run, k, i, std::move (made));

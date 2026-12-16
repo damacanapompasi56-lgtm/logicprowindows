@@ -270,7 +270,7 @@ private:
     juce::ListBox makers, plugins;
     MakerModel makerModel;
     PluginModel pluginModel;
-    juce::TextButton removeBtn { "Plug-in yok" }, rescanBtn { "Yeniden tara" },
+    juce::TextButton removeBtn { tr ("Plug-in yok") }, rescanBtn { tr ("Yeniden tara") },
         folderBtn { tr ("Klasör ekle…") };
     std::vector<juce::PluginDescription> all;
     std::vector<juce::String> makerNames;

@@ -124,6 +124,7 @@ namespace project
             co->setProperty ("offset", clip.offset);
             co->setProperty ("length", clip.length);
             co->setProperty ("name", clip.name);
+            if (clip.tag.isNotEmpty()) co->setProperty ("tag", clip.tag);
             co->setProperty ("colour", clip.colour.toString());
             co->setProperty ("span", clip.span);
             co->setProperty ("gainDb", (double) clip.gainDb);
@@ -205,6 +206,8 @@ namespace project
         o->setProperty ("format", PROJECT_FORMAT);
         o->setProperty ("version", 2);
         o->setProperty ("bpm", e.bpm.load());
+        if (e.cycleValid())
+            o->setProperty ("cycle", juce::Array<juce::var> { (bool) e.cycle, e.cycleStart.load(), e.cycleEnd.load() });
         o->setProperty ("beats", e.beats.load());
         o->setProperty ("unit", e.unit.load());
         o->setProperty ("tracks", tracks);
@@ -228,6 +231,18 @@ namespace project
         juce::StringArray problems;
         e.clear();
         e.bpm = juce::jlimit (20.0, 300.0, (double) root.getProperty ("bpm", 120.0));
+        const auto cycVar = root.getProperty ("cycle", {});
+        if (const auto* cyc = cycVar.getArray(); cyc != nullptr && cyc->size() == 3)
+        {
+            e.cycle = (bool) (*cyc)[0];
+            e.cycleStart = (double) (*cyc)[1];
+            e.cycleEnd = (double) (*cyc)[2];
+        }
+        else
+        {
+            e.cycle = false;
+            e.cycleStart = e.cycleEnd = 0.0;
+        }
         e.beats = juce::jlimit (1, 32, (int) root.getProperty ("beats", 4));
         e.unit = juce::jlimit (1, 32, (int) root.getProperty ("unit", 4));
         if (auto* marks = root.getProperty ("markers", var()).getArray())
@@ -292,6 +307,7 @@ namespace project
                         clip.length = (double) cv.getProperty ("length", 1.0);
                         clip.span = (double) cv.getProperty ("span", 0.0);
                         clip.name = cv.getProperty ("name", "").toString();
+                    clip.tag = cv.getProperty ("tag", "").toString();
                         clip.colour = juce::Colour::fromString (cv.getProperty ("colour", "0").toString());
                         clip.mute = (bool) cv.getProperty ("mute", false);
                         clip.lock = (bool) cv.getProperty ("lock", false);
@@ -319,6 +335,7 @@ namespace project
                     clip.offset = (double) cv.getProperty ("offset", 0.0);
                     clip.length = (double) cv.getProperty ("length", 0.0);
                     clip.name = cv.getProperty ("name", "").toString();
+                    clip.tag = cv.getProperty ("tag", "").toString();
                     clip.colour = juce::Colour::fromString (cv.getProperty ("colour", "0").toString());
                     clip.span = (double) cv.getProperty ("span", 0.0);
                     clip.gainDb = (float) (double) cv.getProperty ("gainDb", 0.0);
@@ -457,7 +474,7 @@ inline bool projectSelfTest()
         juce::WavAudioFormat wav;
         std::unique_ptr<juce::FileOutputStream> stream (wavFile.getFile().createOutputStream());
         std::unique_ptr<juce::AudioFormatWriter> writer;
-        if (stream != nullptr) writer.reset (wav.createWriterFor (stream.get(), 44100.0, 2, 16, {}, 0));
+        if (stream != nullptr) writer.reset (writerFor (wav, stream.get(), 44100.0, 2, 16, 0));
         if (writer == nullptr) return false;
         stream.release(); // the writer owns it now
         juce::AudioBuffer<float> silence (2, 4410);
