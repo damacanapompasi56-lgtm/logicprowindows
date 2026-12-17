@@ -65,6 +65,13 @@ Source: "{#ExeDir}\voice\*"; DestDir: "{app}\voice"; Flags: ignoreversion recurs
 ; Export: ffmpeg encodes MP3, AAC / M4A and MP4 (downloaded by the build into ffmpeg\)
 Source: "{#ExeDir}\ffmpeg\*"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
+[Registry]
+; Windows Error Reporting writes a dump even for crashes that no handler inside the program can see (fail-fast,
+; heap corruption, stack overflow in a plug-in): %APPDATA%\<AppFile>\dumps. only for an all-users (admin) install
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\{#AppFile}.exe"; ValueType: expandsz; ValueName: "DumpFolder"; ValueData: "%APPDATA%\{#AppFile}\dumps"; Flags: uninsdeletekey; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\{#AppFile}.exe"; ValueType: dword; ValueName: "DumpType"; ValueData: "1"; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\{#AppFile}.exe"; ValueType: dword; ValueName: "DumpCount"; ValueData: "5"; Check: IsAdminInstallMode
+
 [UninstallDelete]
 ; files the program writes next to itself (none by design) and the folders the installer made
 Type: dirifempty; Name: "{app}\voice"

@@ -411,7 +411,7 @@ private:
         return paths.isEmpty() ? juce::var() : juce::var ("file:" + paths.joinIntoString ("\n"));
     }
 
-    bool mayDragToExternalWindows() const override { return true; }
+    bool mayDragToExternalWindows() const override { return true; } // also into the step sequencer's own window
 
     Prefs& prefs;
     juce::TextEditor search;
@@ -426,4 +426,90 @@ private:
     std::atomic<bool> stop { false };
     bool scanning = false;
     int found = 0;
+};
+
+// "Kütüphane": the sample browser in a floating panel that slides in from the right edge over the tracks and the
+// mixer (the main window keeps its full width). its own close button, Esc or the Kütüphane button close it again.
+// search, folders, favourites, preview and drag-and-drop are the SoundBrowser's
+class LibraryDrawer : public juce::Component, private juce::Timer
+{
+public:
+    std::function<void()> onMoved;        // the slide moved a step: the owner places the panel again
+    std::function<void (bool)> onToggled; // opened / closed (the owner lights its button)
+
+    explicit LibraryDrawer (SoundBrowser& b) : browser (b)
+    {
+        addAndMakeVisible (browser);
+        closeBtn.setTooltip (tr ("Kapat (Esc)"));
+        closeBtn.onClick = [this] { show (false); };
+        addAndMakeVisible (closeBtn);
+        setWantsKeyboardFocus (true);
+        setVisible (false);
+    }
+
+    bool isOpen() const { return open; }
+    float shown() const { const float t = amount; return 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t); } // ease-out
+
+    void show (bool on)
+    {
+        if (on == open) return;
+        open = on;
+        if (on) { setVisible (true); toFront (true); }
+        startTimerHz (60);
+        if (onToggled) onToggled (on);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        // a soft shadow on the left edge, then the panel
+        const auto r = getLocalBounds().toFloat().withTrimmedLeft ((float) shadowW);
+        juce::ColourGradient shade (juce::Colours::black.withAlpha (0.0f), 0.0f, 0.0f, juce::Colours::black.withAlpha (0.35f),
+                                    (float) shadowW, 0.0f, false);
+        g.setGradientFill (shade);
+        g.fillRect (0, 0, shadowW, getHeight());
+        g.setColour (theme::panel);
+        g.fillRect (r);
+        g.setColour (juce::Colours::white.withAlpha (0.06f));
+        g.fillRect (r.getX(), 0.0f, 1.0f, (float) getHeight());
+        g.setColour (theme::text);
+        g.setFont (Fonts::semibold (13.5f));
+        g.drawText (tr ("Kütüphane"), juce::Rectangle<int> (shadowW + 12, 0, getWidth() - shadowW - 60, headH), juce::Justification::centredLeft);
+        g.setColour (theme::seam);
+        g.fillRect (shadowW, headH - 1, getWidth() - shadowW, 1);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().withTrimmedLeft (shadowW);
+        auto head = r.removeFromTop (headH);
+        closeBtn.setBounds (head.removeFromRight (34).reduced (6));
+        browser.setBounds (r);
+    }
+
+    bool keyPressed (const juce::KeyPress& k) override
+    {
+        if (k == juce::KeyPress::escapeKey) { show (false); return true; }
+        return false;
+    }
+
+    static constexpr int shadowW = 14, headH = 34;
+
+private:
+    void timerCallback() override
+    {
+        const float target = open ? 1.0f : 0.0f;
+        amount = std::abs (target - amount) < 0.09f ? target : amount + (target > amount ? 0.09f : -0.09f); // ~180 ms
+        if (onMoved) onMoved();
+        if (amount == target)
+        {
+            stopTimer();
+            if (! open) setVisible (false);
+            else browser.grabKeyboardFocus();
+        }
+    }
+
+    SoundBrowser& browser;
+    IconButton closeBtn { tr ("Kapat"), icons::cross() };
+    bool open = false;
+    float amount = 0.0f;
 };

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <exception>
+#include <mutex>
 #include <stdexcept>
 
 #if defined (_WIN32)
@@ -63,7 +64,10 @@ namespace
 
     char logPath[1024] {};
     char pendingPath[1060] {};
-    char dumpPath[1060] {};
+    char dumpPath[1100] {};
+    char logDir[1024] {};   // folder of crash.log, with the trailing separator
+    char debugPath[1060] {}; // debug.log: every traced step, written at once
+    std::mutex debugLock;
     char header[256] {};
     char role[160] {};
     thread_local char threadRole[64] {};
@@ -111,6 +115,41 @@ namespace
     // keeps crash.log from growing without end: past 512 KB it starts again
     void appendToLog (const char* text, size_t n);
 
+    // one line into debug.log, on disk before this returns (opened, written, flushed, closed: survives any crash)
+    void appendDebug (const char* text, size_t n);
+
+   #if defined (_WIN32)
+    // crash_20261217-183301_1234.dmp next to crash.log: every crash keeps its own dump
+    void makeDumpName()
+    {
+        std::time_t t = std::time (nullptr);
+        std::tm tmv {};
+        localtime_s (&tmv, &t);
+        const unsigned long pid = (unsigned long) GetCurrentProcessId();
+        char stamp[32];
+        std::strftime (stamp, sizeof (stamp), "%Y%m%d-%H%M%S", &tmv);
+        std::snprintf (dumpPath, sizeof (dumpPath), "%scrash_%s_%lu.dmp", logDir, stamp, pid);
+    }
+   #endif
+
+    void traceLine (const char* utf8)
+    {
+        if (debugPath[0] == 0) return;
+        char when[32];
+        now (when, sizeof (when), true);
+        static thread_local char line[1400];
+       #if defined (_WIN32)
+        const unsigned long pid = (unsigned long) GetCurrentProcessId(), tid = (unsigned long) GetCurrentThreadId();
+       #else
+        const unsigned long pid = (unsigned long) getpid(), tid = (unsigned long) (uintptr_t) pthread_self() & 0xffffu;
+       #endif
+        const int n = std::snprintf (line, sizeof (line), "%s  [%lu/%lu %s]  %s\r\n", when, pid, tid,
+                                     threadRole[0] != 0 ? threadRole : "-", utf8 != nullptr ? utf8 : "");
+        if (n <= 0) return;
+        const std::lock_guard<std::mutex> lock (debugLock);
+        appendDebug (line, (size_t) (n < (int) sizeof (line) ? n : (int) sizeof (line) - 1));
+    }
+
    #if defined (_WIN32)
     wchar_t* wide (const char* utf8, wchar_t* out, int size)
     {
@@ -148,6 +187,39 @@ namespace
         WriteFile (f, text, (DWORD) n, &written, nullptr);
         FlushFileBuffers (f);
         CloseHandle (f);
+    }
+
+    void appendDebug (const char* text, size_t n)
+    {
+        wchar_t path[1100];
+        wide (debugPath, path, 1100);
+        HANDLE f = CreateFileW (path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return;
+        LARGE_INTEGER size {};
+        if (GetFileSizeEx (f, &size) && size.QuadPart == 0)
+        {
+            DWORD w = 0;
+            WriteFile (f, "\xEF\xBB\xBF", 3, &w, nullptr); // UTF-8 mark: Notepad shows the Turkish letters
+        }
+        DWORD written = 0;
+        WriteFile (f, text, (DWORD) n, &written, nullptr);
+        FlushFileBuffers (f);
+        CloseHandle (f);
+    }
+
+    // past 4 MB debug.log becomes debug.old.log and a new one starts
+    void rotateDebug()
+    {
+        wchar_t path[1100], old[1100];
+        wide (debugPath, path, 1100);
+        WIN32_FILE_ATTRIBUTE_DATA info {};
+        if (! GetFileAttributesExW (path, GetFileExInfoStandard, &info)) return;
+        if (info.nFileSizeHigh == 0 && info.nFileSizeLow < 4u * 1024u * 1024u) return;
+        char o[1100];
+        std::snprintf (o, sizeof (o), "%sdebug.old.log", logDir);
+        wide (o, old, 1100);
+        MoveFileExW (path, old, MOVEFILE_REPLACE_EXISTING);
     }
 
     void touchPending()
@@ -267,6 +339,7 @@ namespace
     {
         wchar_t path[1100];
         wide (dumpPath, path, 1100);
+        if (path[0] == 0) return;
         HANDLE f = CreateFileW (path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f == INVALID_HANDLE_VALUE) return;
         MINIDUMP_EXCEPTION_INFORMATION info {};
@@ -274,7 +347,8 @@ namespace
         info.ExceptionPointers = ep;
         info.ClientPointers = FALSE;
         MiniDumpWriteDump (GetCurrentProcess(), GetCurrentProcessId(), f,
-                           (MINIDUMP_TYPE) (MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory),
+                           (MINIDUMP_TYPE) (MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithDataSegs
+                                            | MiniDumpWithUnloadedModules | MiniDumpWithHandleData),
                            ep != nullptr ? &info : nullptr, nullptr, nullptr);
         CloseHandle (f);
     }
@@ -282,6 +356,14 @@ namespace
     void finish (const char* event, EXCEPTION_POINTERS* ep, const CONTEXT* ctx)
     {
         if (crashing.exchange (true)) TerminateProcess (GetCurrentProcess(), 3); // a crash inside the crash handler
+        makeDumpName();
+        {
+            // first the one line that matters into debug.log: if anything below fails, this is still there
+            char line[400];
+            std::snprintf (line, sizeof (line), "ÇÖKME: %s (kod 0x%08lX) — ayrıntı: crash.log, döküm: %s", event,
+                           ep != nullptr ? (unsigned long) ep->ExceptionRecord->ExceptionCode : 0ul, dumpPath);
+            traceLine (line);
+        }
         Text t (report, (int) sizeof (report));
         addHeader (t, event);
         if (ep != nullptr) describe (ep, t);
@@ -353,6 +435,25 @@ namespace
 
    #else // POSIX: signals, for development builds
 
+    void appendDebug (const char* text, size_t n)
+    {
+        const int fd = ::open (debugPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd < 0) return;
+        const ssize_t w = ::write (fd, text, n);
+        (void) w;
+        ::fsync (fd);
+        ::close (fd);
+    }
+
+    void rotateDebug()
+    {
+        struct stat st {};
+        if (::stat (debugPath, &st) != 0 || st.st_size < 4 * 1024 * 1024) return;
+        char o[1100];
+        std::snprintf (o, sizeof (o), "%sdebug.old.log", logDir);
+        ::rename (debugPath, o);
+    }
+
     void appendToLog (const char* text, size_t n)
     {
         struct stat st {};
@@ -373,6 +474,11 @@ namespace
     void onSignal (int sig)
     {
         if (crashing.exchange (true)) _exit (3);
+        {
+            char line[160];
+            std::snprintf (line, sizeof (line), "ÇÖKME: sinyal %d — ayrıntı: crash.log", sig);
+            traceLine (line);
+        }
         Text t (report, (int) sizeof (report));
         addHeader (t, "Sinyal — program kapandı");
         t.fmt ("Sinyal: %d (%s)\r\n", sig, sig == SIGSEGV ? "SIGSEGV" : sig == SIGABRT ? "SIGABRT" : sig == SIGFPE ? "SIGFPE"
@@ -411,12 +517,33 @@ namespace crash
     {
         std::snprintf (logPath, sizeof (logPath), "%s", path);
         std::snprintf (pendingPath, sizeof (pendingPath), "%s.pending", path);
-        std::snprintf (dumpPath, sizeof (dumpPath), "%s", path);
-        if (char* dot = std::strrchr (dumpPath, '.')) std::snprintf (dot, sizeof (dumpPath) - (size_t) (dot - dumpPath), ".dmp");
+        std::snprintf (logDir, sizeof (logDir), "%s", path);
+        {
+            char* cut = std::strrchr (logDir, '\\');
+            if (char* slash = std::strrchr (logDir, '/'); slash != nullptr && (cut == nullptr || slash > cut)) cut = slash;
+            if (cut != nullptr) cut[1] = 0; else logDir[0] = 0;
+        }
+        std::snprintf (debugPath, sizeof (debugPath), "%sdebug.log", logDir);
+        dumpPath[0] = 0; // named when a crash happens
         std::snprintf (header, sizeof (header), "%s", head);
         std::snprintf (role, sizeof (role), "%s", r);
+        {
+            const std::lock_guard<std::mutex> lock (debugLock);
+            rotateDebug();
+        }
         reinstall();
+        char line[600];
+        std::snprintf (line, sizeof (line), "==== %s — %s ====", head, r);
+        traceLine (line);
     }
+
+    void trace (const char* utf8)
+    {
+        note (utf8);
+        traceLine (utf8);
+    }
+
+    const char* debugLogPath() { return debugPath; }
 
     void reinstall()
     {
@@ -428,6 +555,8 @@ namespace crash
         _set_abort_behavior (0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
         signal (SIGABRT, onAbort);
         SetErrorMode (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        ULONG guarantee = 64 * 1024; // a stack overflow still leaves room for the handler to write crash.log and the dump
+        SetThreadStackGuarantee (&guarantee);
        #else
         for (int s : { SIGSEGV, SIGABRT, SIGFPE, SIGILL, SIGBUS })
             std::signal (s, onSignal);
@@ -445,6 +574,10 @@ namespace crash
     void setThreadRole (const char* utf8)
     {
         std::snprintf (threadRole, sizeof (threadRole), "%s", utf8 != nullptr ? utf8 : "");
+       #if defined (_WIN32)
+        ULONG guarantee = 64 * 1024;
+        SetThreadStackGuarantee (&guarantee);
+       #endif
     }
 
     bool sehRun (Fn fn, void* ctx, char* info, int infoSize)
@@ -472,6 +605,9 @@ namespace crash
         if (t.len > 0 && t.p[t.len - 1] != '\n') t.add ("\r\n");
         addCrumbs (t);
         appendToLog (t.p, (size_t) t.len);
+        char line[400];
+        std::snprintf (line, sizeof (line), "Yakalanan hata (program açık kaldı): %s", what != nullptr ? what : "");
+        traceLine (line);
     }
 
     bool takePending()
@@ -577,6 +713,8 @@ namespace ipc
         CloseHandle (h);
         return running;
     }
+
+    bool windowExists (void* hwnd) { return hwnd != nullptr && IsWindow ((HWND) hwnd) != FALSE; }
    #else
     SharedMemory::~SharedMemory()
     {
@@ -677,6 +815,8 @@ namespace ipc
         }
         return true;
     }
+
+    bool windowExists (void* hwnd) { return hwnd != nullptr; }
    #endif
 }
 

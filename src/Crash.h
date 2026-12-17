@@ -1,6 +1,8 @@
 #pragma once
 // crash analysis and guarded calls into plug-in code (the JUCE side of Platform.h)
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <algorithm>
+#include <map>
 #include "AppInfo.h"
 #include "Platform.h"
 #include "Fonts.h"
@@ -18,12 +20,18 @@ namespace crash
 
     inline void note (const juce::String& step) { note (step.toRawUTF8()); }
 
+    // %APPDATA%/MasallahStudio/debug.log: every plug-in step (scan, instance, prepare, editor, graph), written and
+    // flushed one line at a time, so the last line names the step a crash happened in
+    inline juce::File debugLogFile() { return appDataFolder().getChildFile ("debug.log"); }
+    inline void step (const juce::String& s) { trace (s.toRawUTF8()); }
+    inline juce::String u8 (const char* utf8) { return juce::String::fromUTF8 (utf8); } // Turkish literals for log lines
+
     // runs f; a structured exception (access violation...) or a C++ exception inside it is caught, written to crash.log
     // with its stack trace, and false comes back with a short reason in `error`. the program goes on
     template <typename F>
     bool guarded (const juce::String& what, F&& f, juce::String* error = nullptr)
     {
-        note (what);
+        step (what + u8 (" …"));
         auto fail = [&] (const juce::String& reason, const char* info)
         {
             writeHandled (what.toRawUTF8(), info);
@@ -41,6 +49,7 @@ namespace crash
                 const auto firstLine = juce::String::fromUTF8 (info).upToFirstOccurrenceOf ("\n", false, false).trim();
                 return fail (juce::String::fromUTF8 ("Plug-in çöktü (") + firstLine + ")", info);
             }
+            step (what + u8 (" → tamam"));
             return true;
         }
         catch (const std::exception& e) { return fail (juce::String::fromUTF8 ("Plug-in hata verdi: ") + juce::String::fromUTF8 (e.what()), e.what()); }
@@ -50,6 +59,54 @@ namespace crash
     // a plug-in object that failed inside a guarded call is never deleted (its destructor would likely crash too)
     template <typename T>
     void abandon (std::unique_ptr<T>& p) { (void) p.release(); }
+}
+
+// a small profiler for the message thread (painting, timers, layout). on when the environment variable
+// MASALLAH_PROFILE=1 is set: every 5 s the costliest spots (total ms, calls, worst call) go into debug.log
+namespace prof
+{
+    struct Stat { double total = 0.0, worst = 0.0; int calls = 0; };
+
+    inline bool enabled()
+    {
+        static const bool on = juce::SystemStats::getEnvironmentVariable ("MASALLAH_PROFILE", {}) == "1";
+        return on;
+    }
+
+    inline std::map<const char*, Stat>& stats() { static std::map<const char*, Stat> s; return s; }
+
+    inline void report()
+    {
+        static double last = juce::Time::getMillisecondCounterHiRes();
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        if (now - last < 5000.0) return;
+        const double span = now - last;
+        last = now;
+        std::vector<std::pair<const char*, Stat>> list (stats().begin(), stats().end());
+        std::sort (list.begin(), list.end(), [] (const auto& a, const auto& b) { return a.second.total > b.second.total; });
+        juce::String s ("PROFIL (son " + juce::String (span / 1000.0, 1) + " sn, mesaj thread'i):");
+        for (size_t i = 0; i < list.size() && i < 8; ++i)
+            s << "  " << list[i].first << " " << juce::String (list[i].second.total, 1) << " ms/" << list[i].second.calls
+              << crash::u8 (" (en kötü ") << juce::String (list[i].second.worst, 2) << " ms)";
+        crash::step (s);
+        stats().clear();
+    }
+
+    struct Scope
+    {
+        explicit Scope (const char* n) : name (n), t0 (enabled() ? juce::Time::getMillisecondCounterHiRes() : 0.0) {}
+        ~Scope()
+        {
+            if (t0 <= 0.0) return;
+            const double ms = juce::Time::getMillisecondCounterHiRes() - t0;
+            auto& s = stats()[name];
+            s.total += ms;
+            s.worst = juce::jmax (s.worst, ms);
+            ++s.calls;
+        }
+        const char* name;
+        double t0;
+    };
 }
 
 // short notices at the bottom of the main window that go away by themselves ("plug-in yüklenemedi", "kaydedildi").

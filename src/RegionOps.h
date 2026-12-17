@@ -874,6 +874,7 @@ inline void Timeline::showMenu (bool onClip, double at, int fadeZone)
     add (m, "Reverse", 0, [this] { reverseSelected(); }, can, first.reverse);
     add (m, tr ("Reverse Reverb…"), 0, [this, first] { openReverse (first); }, all.size() == 1);
     add (m, tr ("Event FX…"), 0, [this, id = first.id] { openEventFx (id); }, all.size() == 1);
+    add (m, tr ("Melodyne ile düzenle"), cmdMelodyne, [this] { melodyneEdit(); }, can && all.size() == 1);
     add (m, "Normalize", 0, [this] { normaliseSelected(); }, can);
     add (m, tr ("Region Gain…"), 0, [this] { gainDialog(); }, can);
     add (m, tr ("Gain'i sıfırla (0 dB)"), 0, [this] { edit ([] (Clip& c) { c.gainDb = 0.0f; }); }, can);
@@ -1051,6 +1052,118 @@ inline void Timeline::openEventFx (int id)
 
 inline bool Timeline::handleKey (const juce::KeyPress&) { return false; } // keys go through Shortcuts -> command()
 
+// --- Melodyne ---
+
+// the selected region goes to Melodyne in its own window (Melodyne.h): ARA 2 if the build and the plug-in support it,
+// Transfer otherwise. Melodyne runs inside the program: ARA cannot work across the protected child process
+inline void Timeline::melodyneEdit()
+{
+    const auto sel = selection (true);
+    if (sel.size() != 1 || sel[0].midi != nullptr || sel[0].src == nullptr)
+    {
+        toast (tr ("Melodyne için tek bir ses region'ı seç."), Toasts::error);
+        return;
+    }
+    if (library == nullptr) return;
+    const auto types = library->list.getTypes();
+    const auto* found = melodyne::find (types);
+    if (found == nullptr)
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Melodyne",
+            tr ("Plug-in listesinde Melodyne yok. Ayarlar > Plug-in'ler'den Melodyne'in VST3 klasörünü ekleyip tarat "
+                "(genelde C:\\Program Files\\Common Files\\VST3)."));
+        return;
+    }
+    const auto desc = *found;
+    closeMelodyne();
+
+    // the region's audio as Convert to New Sample File takes it: no gain, fades or loop, its own processing kept
+    const Clip c = sel[0];
+    Clip in = dry (c);
+    in.start = 0.0;
+    const double rate = c.src->rate;
+    auto audio = renderClips ({ in }, 0.0, in.total(), rate);
+
+    crash::step (crash::u8 ("Melodyne açılıyor: ") + desc.name + " (" + desc.fileOrIdentifier + "), region: " + c.title());
+    juce::String error;
+    auto plugin = engine.createPlugin (library->format, desc, error, false);
+    if (plugin == nullptr)
+    {
+        toast (tr ("Melodyne yüklenemedi: ") + error, Toasts::error);
+        return;
+    }
+
+    melClip = c.id;
+    melRate = rate;
+    melSession = std::make_shared<melodyne::Session> (std::move (plugin), std::move (audio), rate, c.start, engine.bpm.load(), c.title());
+    auto* panel = new melodyne::Panel (melSession, rate);
+    juce::Component::SafePointer<Timeline> safe (this);
+    panel->onPreview = [safe] (juce::AudioBuffer<float> b, double r)
+    {
+        if (safe != nullptr) safe->engine.playPreview (std::make_shared<const juce::AudioBuffer<float>> (std::move (b)), r);
+    };
+    panel->onStopPreview = [safe] { if (safe != nullptr) safe->engine.stopPreview(); };
+    panel->onApply = [safe] (juce::AudioBuffer<float> b) { if (safe != nullptr) safe->melodyneApply (std::move (b)); };
+    panel->onClose = [safe] // later: the button that asks is inside the window
+    {
+        juce::MessageManager::callAsync ([safe] { if (safe != nullptr) safe->closeMelodyne(); });
+    };
+    melWindow = std::make_unique<melodyne::Window> ("Melodyne - " + c.title(), panel);
+    melWindow->onClose = panel->onClose;
+
+    juce::Component::SafePointer<melodyne::Panel> shown (panel);
+    melodyne::Session::begin (melSession, [shown] (melodyne::Session::Mode m)
+    {
+        crash::step (m == melodyne::Session::Mode::ara ? crash::u8 ("Melodyne: ARA 2 ile bağlandı")
+                                                       : crash::u8 ("Melodyne: ARA yok, Transfer modu"));
+        if (shown != nullptr) shown->setMode (m);
+    });
+}
+
+// "Uygula": Melodyne's output over the region's span becomes the region's new audio file (undoable)
+inline void Timeline::melodyneApply (juce::AudioBuffer<float> audio)
+{
+    bool done = false;
+    const auto id = melClip;
+    change ([&] (size_t, std::vector<Clip>& list)
+    {
+        for (auto& c : list)
+        {
+            if (c.id != id || c.lock) continue;
+            auto src = engine.writeNewSource (audio, melRate, c.title() + " melodyne");
+            if (src == nullptr) { writeFailed(); return false; }
+            Clip out = c;
+            out.src = src;
+            out.orig = nullptr;
+            out.offset = 0.0;
+            out.name = {};
+            out.reverse = false;
+            out.stretch = 1.0;
+            out.semis = 0.0f;
+            c = out;
+            done = true;
+            return true;
+        }
+        return false;
+    });
+    if (! done)
+    {
+        toast (tr ("Melodyne: region bulunamadı (silinmiş ya da kilitli)."), Toasts::error);
+        return;
+    }
+    toast (tr ("Melodyne düzenlemesi region'a yazıldı (Geri al ile döner)."));
+    closeMelodyne();
+}
+
+inline void Timeline::closeMelodyne()
+{
+    if (melWindow == nullptr && melSession == nullptr) return;
+    engine.stopPreview();
+    melWindow.reset();  // the editor first,
+    melSession.reset(); // then the plug-in (and its ARA document)
+    crash::step (crash::u8 ("Melodyne kapatıldı"));
+}
+
 // the region commands of the Shortcuts table; false if the id is not one of them
 inline bool Timeline::command (int id)
 {
@@ -1067,6 +1180,7 @@ inline bool Timeline::command (int id)
         case cmdDuplicate:   duplicateSelected(); break;
         case cmdRepeat:      repeatDialog(); break;
         case cmdMarker:      addMarker (engine.position); break;
+        case cmdMelodyne:    melodyneEdit(); break;
         case cmdSelectAll:
             for (auto* r : rows)
                 for (auto& c : r->clips) picked.insert (c.id);

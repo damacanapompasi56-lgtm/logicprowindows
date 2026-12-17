@@ -31,6 +31,7 @@ struct Prefs
     juce::String voiceMic() const    { return file.getValue ("voiceMic", {}); }
     int voiceSensitivity() const     { return file.getIntValue ("voiceSensitivity", 60); }
     bool voicePushToTalk() const     { return file.getBoolValue ("voicePtt", false); }
+    juce::String voiceFolder() const { return file.getValue ("voiceFolder", {}); } // chosen in Settings; empty = the bundled voice/
 
     // Dosyalar / Kütüphane: sample library folders (the browser of the drum editor), recordings folder
     juce::StringArray libraryFolders() const
@@ -462,8 +463,10 @@ public:
         sandbox.setToggleState (prefs.sandboxPlugins(), juce::dontSendNotification);
         sandbox.onClick = [this] { prefs.set ("sandboxPlugins", sandbox.getToggleState()); if (onChange) onChange(); };
         showLog.onClick = [] { if (crash::logFile().existsAsFile()) crash::logFile().revealToUser(); else toast (tr ("Henüz çökme kaydı yok.")); };
+        showDebug.onClick = [] { if (crash::debugLogFile().existsAsFile()) crash::debugLogFile().revealToUser(); else toast (tr ("Henüz çökme kaydı yok.")); };
         addAndMakeVisible (sandbox);
         addAndMakeVisible (showLog);
+        addAndMakeVisible (showDebug);
         folders.setModel (this);
         folders.setRowHeight (24);
         addAndMakeVisible (folders);
@@ -488,7 +491,14 @@ public:
         sandbox.setBounds (row (tr ("Korumalı mod")).removeFromLeft (320));
         note (tr ("Her plug-in ayrı bir işlemde çalışır: bir plug-in çökerse ya da donarsa yalnız o kapanır, program açık kalır. "
                   "Değişiklik yeni yüklenen plug-in'lere uygulanır. Kapalıyken plug-in'ler programın içinde çalışır (biraz daha hafif)."), 48);
-        showLog.setBounds (row (tr ("Çökme raporu")).removeFromLeft (200));
+        {
+            auto logs = row (tr ("Çökme raporu"));
+            showLog.setBounds (logs.removeFromLeft (200));
+            logs.removeFromLeft (8);
+            showDebug.setBounds (logs.removeFromLeft (200));
+        }
+        note (crash::u8 ("debug.log her plug-in adımını (tarama, yükleme, editör, graph) anında yazar; çökmede son satır hangi adımda "
+                         "kalındığını gösterir. Döküm dosyaları (.dmp) aynı klasördedir."), 34);
         heading (tr ("VST3 klasörleri"));
         auto r = row (tr ("Taranan klasörler"), 120);
         folders.setBounds (r);
@@ -530,7 +540,7 @@ private:
     Prefs& prefs;
     std::function<void()> onChange;
     juce::ToggleButton sandbox;
-    juce::TextButton showLog { tr ("crash.log'u göster") };
+    juce::TextButton showLog { tr ("crash.log'u göster") }, showDebug { "debug.log" };
     juce::ListBox folders;
     juce::TextButton add { tr ("Klasör ekle…") }, remove { tr ("Klasörü çıkar") },
         scan { tr ("Yeni / değişenleri tara") }, rescan { tr ("Tümünü yeniden tara") };
@@ -627,41 +637,57 @@ public:
         ptt.setToggleState (prefs.voicePushToTalk(), juce::dontSendNotification);
         ptt.onClick = [this] { prefs.set ("voicePtt", ptt.getToggleState()); changedNow(); };
 
-        getBtn.setButtonText (tr ("Türkçe modeli indir (~40 MB)"));
-        getBtn.onClick = [this] { fetch(); };
+        pickBtn.setButtonText (crash::u8 ("Klasörden seç…"));
+        pickBtn.onClick = [this] { pick(); };
+        resetBtn.setButtonText (crash::u8 ("Paketteki modeli kullan"));
+        resetBtn.onClick = [this] { prefs.set ("voiceFolder", juce::String()); updateStatus(); changedNow(); };
         status.setFont (Fonts::regular (12.5f));
         status.setColour (juce::Label::textColourId, theme::text);
-        for (auto* c : std::initializer_list<juce::Component*> { &enabled, &wake, &mic, &sensitivity, &ptt, &getBtn, &status }) addAndMakeVisible (c);
+        where.setFont (Fonts::regular (11.0f));
+        where.setColour (juce::Label::textColourId, theme::dim);
+        for (auto* c : std::initializer_list<juce::Component*> { &enabled, &wake, &mic, &sensitivity, &ptt, &pickBtn, &resetBtn, &status, &where })
+            addAndMakeVisible (c);
         updateStatus();
     }
 
-    void updateStatus (const juce::String& extra = {})
+    void updateStatus()
     {
-        const bool lib = voice::findLibrary().existsAsFile(), model = voice::findModel().isDirectory();
-        status.setText (extra.isNotEmpty() ? extra
-                        : (lib ? tr ("Tanıma motoru (Vosk): hazır") : tr ("Tanıma motoru (Vosk): yok"))
-                              + "   •   " + (model ? tr ("Türkçe model: hazır") : tr ("Türkçe model: yok")),
+        voice::customFolder() = prefs.voiceFolder();
+        const auto libFile = voice::findLibrary();
+        const auto modelDir = voice::findModel();
+        const bool lib = libFile.existsAsFile(), model = modelDir.isDirectory();
+        status.setText ((lib ? tr ("Tanıma motoru (Vosk): hazır") : tr ("Tanıma motoru (Vosk): yok"))
+                            + "   •   " + (model ? tr ("Türkçe model: hazır") : tr ("Türkçe model: yok")),
                         juce::dontSendNotification);
-        getBtn.setEnabled (! downloading && (! model || ! lib));
+        where.setText (model ? modelDir.getFullPathName()
+                             : crash::u8 ("Model aranılan yerler: ") + [] { juce::StringArray s; for (auto& f : voice::folders()) s.add (f.getFullPathName()); return s.joinIntoString ("  |  "); }(),
+                       juce::dontSendNotification);
+        resetBtn.setEnabled (prefs.voiceFolder().isNotEmpty());
     }
 
-    void fetch()
+    // a folder that holds the model (am/ + conf/), or a folder with the model and libvosk in it (like voice/ of the
+    // package). nothing is downloaded
+    void pick()
     {
-        downloading = true;
-        updateStatus (tr ("İndirme başlıyor…"));
+        chooser = std::make_unique<juce::FileChooser> (crash::u8 ("Ses modeli klasörünü seçin (vosk-model-small-tr …)"),
+                                                       juce::File::getSpecialLocation (juce::File::userHomeDirectory));
         juce::Component::SafePointer<VoicePage> safe (this);
-        voice::download ([safe] (double p, const juce::String& t)
-                         {
-                             if (safe != nullptr) safe->updateStatus (t + "  " + juce::String (juce::roundToInt (p * 100.0)) + " %");
-                         },
-                         [safe] (bool ok, juce::String why)
-                         {
-                             if (safe == nullptr) return;
-                             safe->downloading = false;
-                             safe->updateStatus();
-                             if (! ok) safe->updateStatus (tr ("İndirilemedi: ") + why);
-                             else safe->changedNow(); // the listener restarts with the model
-                         });
+        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                              [safe] (const juce::FileChooser& c)
+        {
+            if (safe == nullptr) return;
+            const auto dir = c.getResult();
+            if (! dir.isDirectory()) return;
+            if (! voice::modelIn (dir).isDirectory())
+            {
+                safe->status.setText (crash::u8 ("Bu klasörde model yok (içinde am/ ve conf/ klasörleri olmalı): ") + dir.getFullPathName(),
+                                      juce::dontSendNotification);
+                return;
+            }
+            safe->prefs.set ("voiceFolder", dir.getFullPathName());
+            safe->updateStatus();
+            safe->changedNow(); // the listener restarts with this model
+        });
     }
 
     void resized() override
@@ -673,8 +699,13 @@ public:
         note (tr ("Yalnız bu kelimeden sonra söylenen kısa cümle komut sayılır; kayıtta söyledikleriniz komut olarak algılanmaz."));
         heading (tr ("Tanıma"));
         status.setBounds (row (tr ("Durum")).removeFromLeft (520));
-        getBtn.setBounds (row ({}).removeFromLeft (240));
-        note (tr ("Çevrimdışı çalışır (Vosk, küçük Türkçe model); ses bilgisayardan çıkmaz. Kurulum paketi modeli içerir; yoksa buradan indirilir."));
+        where.setBounds (row ({}, 20).removeFromLeft (560));
+        auto b = row (crash::u8 ("Model klasörü"));
+        pickBtn.setBounds (b.removeFromLeft (170));
+        b.removeFromLeft (8);
+        resetBtn.setBounds (b.removeFromLeft (200));
+        note (crash::u8 ("Çevrimdışı çalışır (Vosk, küçük Türkçe model); ses bilgisayardan çıkmaz. Model kurulum paketinde ve portable "
+                       "klasörde (voice\\) gelir; program internetten bir şey indirmez. Başka bir modeli kullanmak için klasörünü seçin."), 48);
         heading (tr ("Dinleme"));
         mic.setBounds (row (tr ("Mikrofon")).removeFromLeft (320));
         note (tr ("Komut dinleme ayrı bir giriş akışıdır: kayıt aldığınız ses kartından bağımsız çalışır, kaydı etkilemez."));
@@ -695,9 +726,9 @@ private:
     juce::TextEditor wake;
     juce::ComboBox mic;
     juce::Slider sensitivity { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
-    juce::TextButton getBtn;
-    juce::Label status;
-    bool downloading = false;
+    juce::TextButton pickBtn, resetBtn;
+    juce::Label status, where;
+    std::unique_ptr<juce::FileChooser> chooser;
 };
 
 // Dosyalar / Kütüphane: the sample library folders (indexed by the sample browser), where recordings go, presets

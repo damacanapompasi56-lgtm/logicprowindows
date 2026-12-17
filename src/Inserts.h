@@ -242,6 +242,8 @@ private:
             for (auto& f : extra) path.add (juce::File (f));
 
             std::vector<std::unique_ptr<Job>> todo, running;
+            crash::setThreadRole ("plug-in tarama");
+            crash::step (crash::u8 ("Tarama başlıyor: ") + path.toString());
             for (auto& p : vst3.searchPathsForPlugins (path, true, false))
             {
                 if (threadShouldExit()) return;
@@ -260,6 +262,7 @@ private:
             const size_t workers = (size_t) juce::jlimit (4, 8, juce::SystemStats::getNumCpus());
             const size_t jobs = todo.size();
             this->total = (int) jobs;
+            crash::step (crash::u8 ("Tarama: ") + juce::String ((int) jobs) + crash::u8 (" yeni/değişmiş dosya"));
             size_t next = 0, completed = 0;
 
             while ((next < jobs || ! running.empty()) && ! threadShouldExit())
@@ -271,6 +274,7 @@ private:
                     j->started = juce::Time::getMillisecondCounter();
                     j->launched = j->child.start (juce::StringArray { exe, "--scan", j->path,
                                                                       j->temp->getFile().getFullPathName() }, 0);
+                    crash::step (crash::u8 ("Tarama: ") + j->path + (j->launched ? crash::u8 (" …") : crash::u8 (" (tarama işlemi başlatılamadı)")));
                     running.push_back (std::move (j));
                     publishCurrent (running);
                 }
@@ -297,6 +301,8 @@ private:
                         }
                     }
 
+                    crash::step (crash::u8 ("Tarama: ") + r.path + (r.bad ? (alive ? crash::u8 (" → zaman aşımı, atlandı") : crash::u8 (" → çöktü/okunamadı, atlandı"))
+                                                                         : " -> " + juce::String ((int) r.types.size()) + " plug-in"));
                     running.erase (running.begin() + (std::ptrdiff_t) i);
                     {
                         const juce::ScopedLock sl (lock);
@@ -311,6 +317,7 @@ private:
             }
 
             for (auto& j : running) j->child.kill();
+            crash::step (crash::u8 ("Tarama bitti"));
             progress = 1.0;
             done = true;
         }
@@ -466,7 +473,8 @@ private:
     void refresh() // bypass and programs can also change outside this window
     {
         auto& p = *insert.plugin;
-        const bool many = p.getNumPrograms() > 1;
+        const bool usable = ! insert.crashed || insert.sandbox != nullptr; // never call into a plug-in that crashed here
+        const bool many = usable && p.getNumPrograms() > 1;
         bypass.setToggleState (! insert.bypass, juce::dontSendNotification); // lit = processing
         for (auto* b : std::initializer_list<juce::Component*> { &prev, &preset, &next })
             b->setEnabled (many);
@@ -516,7 +524,8 @@ struct PluginWindow : juce::DocumentWindow
         auto& p = *insert.plugin;
         juce::AudioProcessorEditor* editor = nullptr;
         juce::String error;
-        if (p.hasEditor() && ! crash::guarded (tr ("Plug-in penceresi açılıyor: ") + p.getName(),
+        crash::step (tr ("Plug-in penceresi açılıyor: ") + p.getName() + (insert.sandbox != nullptr ? " [korumali]" : ""));
+        if (p.hasEditor() && ! crash::guarded (tr ("Plug-in editörü oluşturuluyor: ") + p.getName(),
                                                [&] { editor = p.createEditorIfNeeded(); }, &error))
         {
             editor = nullptr; // whatever it made is left alone; the plug-in is switched off to be safe
@@ -528,6 +537,7 @@ struct PluginWindow : juce::DocumentWindow
         setResizable (editor->isResizable(), false);
         setContentOwned (new PluginFrame (insert, doc, editor, engine, channel), true);
         centreWithSize (getWidth(), getHeight());
+        crash::step (crash::u8 ("Plug-in penceresi hazır: ") + p.getName());
     }
 
     PluginFrame& frame() { return *static_cast<PluginFrame*> (getContentComponent()); }
@@ -539,6 +549,15 @@ struct PluginWindow : juce::DocumentWindow
 inline void openPluginWindow (Insert& insert, Doc& doc, const juce::String& channel, Engine* engine = nullptr,
                               Channel* owner = nullptr, bool onTop = false)
 {
+    jassert (juce::MessageManager::existsAndIsCurrentThread());
+    if (insert.plugin == nullptr) return;
+    // a plug-in that crashed inside this program is not touched again (its editor would run its broken code); a
+    // sandboxed one only lost its process and shows a plain panel
+    if (insert.crashed && insert.sandbox == nullptr && insert.window == nullptr)
+    {
+        toast (insert.plugin->getName() + tr (": plug-in çöktüğü için penceresi açılmadı. Ayrıntı: crash.log"), Toasts::warning);
+        return;
+    }
     if (insert.window == nullptr) insert.window = std::make_unique<PluginWindow> (insert, doc, engine, owner);
     auto* window = static_cast<PluginWindow*> (insert.window.get());
     window->setName (channel + " - " + insert.plugin->getName());
@@ -553,7 +572,21 @@ inline void openPluginWindow (Insert& insert, Doc& doc, const juce::String& chan
             other->setVisible (false);
         }
 
-    window->setVisible (true);
+    // showing the window is when a VST3 attaches its own view to it (IPlugView::attached): plug-in code that can crash.
+    // in this process it runs inside the guard; a crash there switches the plug-in off and leaves its window alone
+    if (insert.sandbox == nullptr && insert.plugin->getPluginDescription().pluginFormatName != BUILTIN_FORMAT)
+    {
+        juce::String error;
+        if (! crash::guarded (tr ("Plug-in editörü ekrana bağlanıyor: ") + insert.plugin->getName(), [window] { window->setVisible (true); }, &error))
+        {
+            insert.crashed = true;
+            insert.bypass = true;
+            (void) insert.window.release(); // its teardown would run the broken code again
+            toast (insert.plugin->getName() + tr (": arayüz açılırken çöktü, plug-in kapatıldı. Ayrıntı: crash.log"), Toasts::error);
+            return;
+        }
+    }
+    else window->setVisible (true);
     if (auto* peer = window->getPeer()) backdrop::roundCorners (peer->getNativeHandle()); // Windows 11: rounded, dark frame
     window->toFront (true);
 }
@@ -570,6 +603,23 @@ public:
 
     int getIndex() const { return index; }
     Insert* slot() const { return slotAt (channel.inserts, index); }
+
+    // what the slot shows, as a number (checked 30 times a second for every slot: no strings); repaint when it changes
+    juce::int64 stateKey() const
+    {
+        if (loading) return 1;
+        auto* in = slot();
+        if (in == nullptr) return 0;
+        return (juce::int64) reinterpret_cast<juce::pointer_sized_int> (in) * 32 + (in->bypass ? 4 : 0) + (in->crashed ? 2 : 0)
+               + (channel.fxBypass ? 8 : 0) + (engine.bypassAll ? 16 : 0) + 3;
+    }
+
+    void paintOverChildren (juce::Graphics& g) override
+    {
+        if (! dropHint) return;
+        g.setColour (theme::amber);
+        g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (1.0f), 3.0f, 1.6f);
+    }
 
     // what the slot shows; repaint only when this changes
     juce::String state() const
@@ -600,7 +650,7 @@ public:
             return;
         }
 
-        const bool on = in != nullptr && ! in->bypass;
+        const bool on = in != nullptr && ! in->bypass && ! channel.fxBypass && ! engine.bypassAll; // the channel's or the global bypass
         const auto base = (loading ? juce::Colour (0xff3a4250) : on ? juce::Colour (0xff2b6cc4) : juce::Colour (0xff474d56))
                               .brighter (isMouseOver() ? 0.12f : 0.0f);
         g.setGradientFill (juce::ColourGradient (base.brighter (0.18f), 0.0f, r.getY(), base.darker (0.2f), 0.0f, r.getBottom(), false));
@@ -632,17 +682,38 @@ public:
         juce::ignoreUnused (on);
     }
 
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (slot() == nullptr || loading || e.getDistanceFromDragStart() <= 5) return;
+        // drag onto any slot of any strip: move there (Alt: a copy, with the same settings)
+        setMouseCursor (e.mods.isAltDown() ? juce::MouseCursor::CopyingCursor : juce::MouseCursor::DraggingHandCursor);
+        auto* over = slotUnder (e.getScreenPosition());
+        if (over != dropTarget.getComponent())
+        {
+            if (auto* old = dropTarget.getComponent()) { old->dropHint = false; old->repaint(); }
+            dropTarget = over != this ? over : nullptr;
+            if (auto* t = dropTarget.getComponent()) { t->dropHint = true; t->repaint(); }
+        }
+    }
+
     void mouseUp (const juce::MouseEvent& e) override
     {
         auto* in = slot();
 
         if (e.getDistanceFromDragStart() > 5)
         {
-            auto* parent = getParentComponent();
-            auto* target = dynamic_cast<SlotView*> (parent->getComponentAt (e.getEventRelativeTo (parent).getPosition()));
-            if (in != nullptr && target != nullptr && &target->channel == &channel)
-                moveTo (target->index);
-            parent->repaint();
+            setMouseCursor (juce::MouseCursor::NormalCursor);
+            if (auto* old = dropTarget.getComponent()) { old->dropHint = false; old->repaint(); }
+            dropTarget = nullptr;
+            auto* target = slotUnder (e.getScreenPosition());
+            if (in != nullptr && ! loading && target != nullptr && target != this && ! target->loading)
+            {
+                if (e.mods.isAltDown()) copyTo (*target);
+                else if (&target->channel == &channel) moveTo (target->index);
+                else moveAcross (*target);
+            }
+            if (auto* parent = getParentComponent()) parent->repaint();
+            return;
         }
         else if (loading)
             return;
@@ -660,7 +731,7 @@ public:
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
         auto* in = slot();
-        if (in == nullptr || e.x < 14 || e.x >= getWidth() - 12) return;
+        if (loading || in == nullptr || in->leaving || e.x < 14 || e.x >= getWidth() - 12) return;
         openPluginWindow (*in, doc, channel.name, &engine, &channel);
     }
 
@@ -677,6 +748,77 @@ private:
                               safe->repaint();
                               if (safe->onChange) safe->onChange();
                           });
+    }
+
+    // the slot under a point of the screen, in any strip of any window
+    static SlotView* slotUnder (juce::Point<int> screen)
+    {
+        auto* c = juce::Desktop::getInstance().findComponentAt (screen);
+        while (c != nullptr && dynamic_cast<SlotView*> (c) == nullptr) c = c->getParentComponent();
+        return dynamic_cast<SlotView*> (c);
+    }
+
+    // to another channel: the two slots swap (an empty one just takes the plug-in). one undo step
+    void moveAcross (SlotView& t)
+    {
+        auto* e = &engine;
+        auto* a = &channel;
+        auto* b = &t.channel;
+        const int i = index, j = t.index;
+        e->swapAcross (*a, i, *b, j);
+        auto again = [e, a, b, i, j] { if (e->owns (a) && e->owns (b)) e->swapAcross (*a, i, *b, j); };
+        doc.push (again, again);
+        crash::step (crash::u8 ("Insert taşındı: ") + a->name + " -> " + b->name);
+        // the strips line up their slot rows on their next tick (not here: that could delete this very slot view)
+        repaint();
+        t.repaint();
+    }
+
+    // Alt-drag: a new instance of the same plug-in with the same settings in the target slot (loaded like any other)
+    void copyTo (SlotView& t)
+    {
+        auto* in = slot();
+        if (in == nullptr || in->plugin == nullptr) return;
+        if (in->crashed && in->sandbox == nullptr) { toast (tr ("Çökmüş plug-in kopyalanamaz"), Toasts::warning); return; }
+        juce::MemoryBlock state;
+        auto& p = *in->plugin;
+        if (in->sandbox != nullptr) p.getStateInformation (state);
+        else crash::guarded (tr ("Plug-in ayarları kopyalanıyor: ") + p.getName(), [&] { p.getStateInformation (state); });
+        const auto desc = p.getPluginDescription();
+        const bool bypassed = in->bypass;
+
+        t.loading = true;
+        t.pending = desc.name;
+        t.repaint();
+        juce::Component::SafePointer<SlotView> safe (&t);
+        auto* eng = &engine;
+        auto* ch = &t.channel;
+        auto* dc = &doc;
+        const int at = t.index;
+        engine.loadInsertAsync (library.format, desc, [safe, eng, ch, dc, at, state, bypassed, name = desc.name] (std::unique_ptr<Insert> made,
+                                                                                                               const juce::String& error)
+        {
+            if (made != nullptr && eng->owns (ch))
+            {
+                auto& plugin = *made->plugin;
+                if (state.getSize() > 0)
+                {
+                    if (made->sandbox != nullptr) plugin.setStateInformation (state.getData(), (int) state.getSize());
+                    else crash::guarded (tr ("Kopyanın ayarları yükleniyor: ") + name,
+                                         [&] { plugin.setStateInformation (state.getData(), (int) state.getSize()); });
+                }
+                made->bypass = bypassed;
+                dc->replaceInsert (*eng, *ch, at, std::move (made));
+            }
+            else if (made == nullptr)
+                toast (name + tr (" yüklenemedi: ") + error, Toasts::error);
+            if (safe != nullptr)
+            {
+                safe->loading = false;
+                safe->repaint();
+                if (safe->onChange) safe->onChange();
+            }
+        });
     }
 
     void moveTo (int to)
@@ -718,6 +860,7 @@ private:
     Channel& channel;
     const int index;
     Doc& doc;
-    bool loading = false;
+    bool loading = false, dropHint = false;
     juce::String pending;
+    juce::Component::SafePointer<SlotView> dropTarget; // the slot under a drag, outlined
 };

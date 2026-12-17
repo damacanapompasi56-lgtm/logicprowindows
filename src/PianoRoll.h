@@ -514,16 +514,15 @@ private:
     void startPreview (int pitch)
     {
         stopPreview();
-        if (host.channel) host.engine->liveTarget = host.channel();
         pressedKey = pitch;
-        host.engine->uiMidi.addMessageToQueue (juce::MidiMessage::noteOn (1, pitch, lastVel).withTimeStamp (juce::Time::getMillisecondCounterHiRes() * 0.001));
+        if (auto* ch = host.channel ? host.channel() : nullptr) host.engine->audition (*ch, pitch, lastVel, true);
         repaint (keyArea());
     }
 
     void stopPreview()
     {
         if (pressedKey < 0) return;
-        host.engine->uiMidi.addMessageToQueue (juce::MidiMessage::noteOff (1, pressedKey).withTimeStamp (juce::Time::getMillisecondCounterHiRes() * 0.001));
+        if (auto* ch = host.channel ? host.channel() : nullptr) host.engine->audition (*ch, pressedKey, 0.0f, false);
         pressedKey = -1;
         repaint (keyArea());
     }

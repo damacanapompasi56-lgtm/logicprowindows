@@ -125,18 +125,37 @@ public:
     void prepareToPlay (double sr, int) override { rate = sr; for (auto& v : voices) v.pad = -1; }
     void releaseResources() override {}
 
+    // any thread: plays a pad at the start of the next block (pad previews: no MIDI queue in between)
+    void queueTrigger (int pad, float vel)
+    {
+        if (pad < 0 || pad >= numPads) return;
+        queuedVel[pad].store (juce::jlimit (0.05f, 1.0f, vel));
+        queued.fetch_or (1u << (unsigned) pad);
+    }
+
     void processBlock (juce::AudioBuffer<float>& b, juce::MidiBuffer& midi) override
     {
         b.clear();
+        // queued pad previews start right after any "all notes off" at the start of the block (a stop), not before it
+        bool previewsDone = false;
+        auto previews = [this, &previewsDone]
+        {
+            if (std::exchange (previewsDone, true)) return;
+            if (const auto q = queued.exchange (0u); q != 0u)
+                for (int pad = 0; pad < numPads; ++pad)
+                    if ((q >> (unsigned) pad) & 1u) trigger (pad, queuedVel[pad].load());
+        };
         int done = 0;
         for (const auto meta : midi)
         {
+            if (meta.samplePosition > 0) previews();
             render (b, done, meta.samplePosition);
             done = meta.samplePosition;
             const auto m = meta.getMessage();
             if (m.isNoteOn()) trigger (m.getNoteNumber() - firstNote, m.getFloatVelocity());
             else if (m.isAllNotesOff() || m.isAllSoundOff()) for (auto& v : voices) v.pad = -1;
         }
+        previews();
         render (b, done, b.getNumSamples());
     }
 
@@ -226,4 +245,6 @@ private:
 
     Voice voices[32];
     double rate = 44100.0;
+    std::atomic<juce::uint32> queued { 0 };
+    std::atomic<float> queuedVel[numPads] {};
 };

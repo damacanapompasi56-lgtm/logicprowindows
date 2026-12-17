@@ -118,6 +118,28 @@ struct BeatTest
             if (! (before < 1.0e-4f && at > 0.05f)) { std::printf ("  beat: before %g at %g\n", before, at); fail ("sequencer playback"); }
         }
 
+        // the real path a sound takes: the audio device callback (not render()), a pad preview right after a stop, and
+        // the pattern played through the callback too
+        {
+            float left[512] {}, right[512] {};
+            float* outs[2] { left, right };
+            const juce::AudioIODeviceCallbackContext context {};
+            auto peakOf = [&] { float m = 0.0f; for (int i = 0; i < 512; ++i) m = juce::jmax (m, std::abs (left[i]), std::abs (right[i])); return m; };
+            e.running = true;
+            e.audition (drums, DrumRack::firstNote, 0.9f, true);
+            e.audioDeviceIOCallbackWithContext (nullptr, 0, outs, 2, 512, context);
+            if (peakOf() < 0.05f) { std::printf ("  beat: preview peak %g\n", peakOf()); fail ("pad preview through the device"); }
+            for (int i = 0; i < 40; ++i) e.audioDeviceIOCallbackWithContext (nullptr, 0, outs, 2, 512, context); // the hit dies away
+
+            e.locate (0.95);
+            e.playing = true;
+            float heard = 0.0f;
+            for (int i = 0; i < 20; ++i) { e.audioDeviceIOCallbackWithContext (nullptr, 0, outs, 2, 512, context); heard = juce::jmax (heard, peakOf()); }
+            e.playing = false;
+            e.running = false;
+            if (heard < 0.05f) { std::printf ("  beat: callback playback %g\n", heard); fail ("pattern through the device"); }
+        }
+
         // the piano roll: a click on the grid at beat 1, pitch 60 draws a note there
         {
             auto c = e.getClips (drums);

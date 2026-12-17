@@ -17,6 +17,14 @@ namespace crash
     // a step the program is taking ("plug-in yükleniyor: Serum → Instrument 1"); the last 32 go into crash.log
     void note (const char* utf8);
 
+    // like note(), and the line is also written at once to debug.log next to crash.log (time, process, thread), so the
+    // last step survives even a crash that no handler sees (fail-fast, heap corruption, a killed process).
+    // not for the audio thread: it opens and writes a file
+    void trace (const char* utf8);
+
+    // full path of debug.log (UTF-8); empty before install()
+    const char* debugLogPath();
+
     // names the calling thread in crash.log ("ses", "arayüz", "plug-in yükleme")
     void setThreadRole (const char* utf8);
 
@@ -80,6 +88,7 @@ namespace ipc
 
     int currentProcessId();
     bool processAlive (int pid); // false once the process has ended (crashed or quit)
+    bool windowExists (void* nativeWindowHandle); // a window handle from another process is still valid
 }
 
 namespace backdrop

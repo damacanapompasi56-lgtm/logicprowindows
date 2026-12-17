@@ -9,7 +9,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - run: cmake -B build -A x64
+      # Melodyne ile düzenle (ARA 2 host): Celemony's ARA SDK (Apache 2.0). without it the build still works and
+      # Melodyne opens in Transfer mode; the configure step says which one was built
+      - name: ARA SDK
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          git clone --depth 1 --branch releases/2.2.0 --recursive --shallow-submodules https://github.com/Celemony/ARA_SDK.git ARA_SDK
+          if (-not (Test-Path ARA_SDK/ARA_API/ARAInterface.h)) { Write-Host "::warning title=ARA SDK::not downloaded - Melodyne will open in Transfer mode only" }
+
+      - run: cmake -B build -A x64 "-DARA_SDK_DIR=$pwd/ARA_SDK"
+        shell: pwsh
 
       # the program's name, version and file names are set once, in CMakeLists.txt; CMake writes them to build/appinfo.txt
       - name: App name and version
@@ -25,8 +35,10 @@ jobs:
 
       - run: cmake --build build --config Release --parallel
 
-      # voice commands (Bölüm 9): offline recognizer (Vosk) + small Turkish model, next to the exe in voice\
-      # a failed download only leaves the feature to Settings > Sesli Komut > "Türkçe modeli indir"
+      # voice commands (Bölüm 9): offline recognizer (Vosk) + small Turkish model, downloaded HERE (never by the program)
+      # and shipped next to the exe in voice\ (Setup and portable). a failed download does not stop the build: it is
+      # reported as a warning with the real HTTP code, and the package then lacks voice\ (Settings > Sesli Komut >
+      # "Klasörden seç" can point at a model folder)
       - name: Voice model (Vosk)
         shell: pwsh
         continue-on-error: true
@@ -34,14 +46,42 @@ jobs:
           $voice = Join-Path (Resolve-Path "${{ steps.app.outputs.dir }}").Path "voice"
           New-Item -ItemType Directory -Force $voice | Out-Null
           $ProgressPreference = 'SilentlyContinue'
-          Invoke-WebRequest https://github.com/alphacep/vosk-api/releases/download/v0.3.45/vosk-win64-0.3.45.zip -OutFile vosk.zip
-          Expand-Archive vosk.zip -DestinationPath vosk-lib -Force
-          Get-ChildItem vosk-lib -Recurse -Filter *.dll | Copy-Item -Destination $voice
-          Invoke-WebRequest https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip -OutFile model.zip
-          Expand-Archive model.zip -DestinationPath vosk-model -Force
-          $m = Get-ChildItem vosk-model -Directory | Select-Object -First 1
-          Copy-Item $m.FullName (Join-Path $voice "model") -Recurse -Force
+          function Get-Download([string] $url, [string] $out) {
+            for ($i = 1; $i -le 3; $i++) {
+              try {
+                $r = Invoke-WebRequest -Uri $url -OutFile $out -PassThru -UseBasicParsing -TimeoutSec 600
+                Write-Host "downloaded: $url (HTTP $([int]$r.StatusCode), $((Get-Item $out).Length) bytes)"
+                return $true
+              } catch {
+                $code = $null
+                if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+                $why = if ($code) { "HTTP $code" } else { $_.Exception.Message }
+                Write-Host "::warning title=Voice model download::try $i/3 failed: $url -> $why"
+                Start-Sleep -Seconds (10 * $i)
+              }
+            }
+            return $false
+          }
+          try {
+            if (Get-Download "https://github.com/alphacep/vosk-api/releases/download/v0.3.45/vosk-win64-0.3.45.zip" "vosk.zip") {
+              Expand-Archive vosk.zip -DestinationPath vosk-lib -Force
+              Get-ChildItem vosk-lib -Recurse -Filter *.dll | Copy-Item -Destination $voice
+            }
+            if (Get-Download "https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip" "model.zip") {
+              Expand-Archive model.zip -DestinationPath vosk-model -Force
+              $m = Get-ChildItem vosk-model -Directory | Select-Object -First 1
+              Copy-Item $m.FullName (Join-Path $voice "model") -Recurse -Force
+            }
+          } catch {
+            Write-Host "::warning title=Voice model::unpacking failed: $($_.Exception.Message)"
+          }
+          $lib = Test-Path (Join-Path $voice "libvosk.dll")
+          $model = (Test-Path (Join-Path $voice "model\am")) -and (Test-Path (Join-Path $voice "model\conf"))
+          if (-not $lib)   { Write-Host "::warning title=Voice model::libvosk.dll is NOT in the package (voice commands off until a folder is chosen in Settings)" }
+          if (-not $model) { Write-Host "::warning title=Voice model::the Turkish model is NOT in the package (Settings > Sesli Komut > Klasorden sec)" }
+          if ($lib -and $model) { Write-Host "voice\ ready: libvosk.dll + model" }
           Get-ChildItem $voice
+          exit 0
 
       # Export (Bölüm 10): MP3 / AAC / MP4 are encoded by ffmpeg, shipped in ffmpeg\ next to the exe (static GPL build:
       # libmp3lame, AAC, libx264). Personal use; the licence file goes along
@@ -66,6 +106,14 @@ jobs:
           $p = Start-Process "${{ steps.app.outputs.exe }}" -ArgumentList --selftest -PassThru -Wait -RedirectStandardOutput selftest.txt
           Get-Content selftest.txt
           if ($p.ExitCode -ne 0) { exit 1 }
+
+      # protected mode (Plug-in'leri korumalı çalıştır): the sandbox host is this same exe; it must start and answer
+      - name: Sandbox host test
+        shell: pwsh
+        run: |
+          $p = Start-Process "${{ steps.app.outputs.exe }}" -ArgumentList --sandboxtest -PassThru -Wait -RedirectStandardOutput sandbox.txt
+          Get-Content sandbox.txt
+          if ($p.ExitCode -ne 0) { Write-Error "the sandbox host did not start or answer"; exit 1 }
 
       - name: Smoke test (window stays open)
         shell: pwsh
@@ -112,7 +160,32 @@ jobs:
           foreach ($sub in 'voice', 'ffmpeg') {   # voice commands and Export (MP3 / AAC / MP4) need these folders
             $src = Join-Path (Split-Path "${{ steps.app.outputs.exe }}") $sub
             if (Test-Path $src) { Copy-Item $src $out -Recurse }
+            else { Write-Host "::warning title=Portable::$sub\ is not in the portable folder" }
           }
+          # the portable copy must run its own sandbox host (same exe, its own folder)
+          $exe = Join-Path $out (Split-Path "${{ steps.app.outputs.exe }}" -Leaf)
+          if (-not (Test-Path $exe)) { Write-Error "the exe is missing from the portable folder"; exit 1 }
+          $p = Start-Process $exe -ArgumentList --sandboxtest -PassThru -Wait -RedirectStandardOutput portable-sandbox.txt
+          Get-Content portable-sandbox.txt
+          if ($p.ExitCode -ne 0) { Write-Error "sandbox host test failed in the portable folder"; exit 1 }
+          Get-ChildItem $out -Recurse -Depth 1 | Select-Object FullName, Length
+
+      # debug.log / crash.log of the tests above, for diagnosis (also when a step failed)
+      - name: Collect logs
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
+          $dir = Join-Path $env:APPDATA "${{ steps.app.outputs.file }}"
+          if (Test-Path $dir) { Get-ChildItem $dir -Filter *.log | Copy-Item -Destination logs }
+          foreach ($f in 'selftest.txt', 'sandbox.txt', 'portable-sandbox.txt') { if (Test-Path $f) { Copy-Item $f logs } }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test logs
+          path: logs
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v4
         with:

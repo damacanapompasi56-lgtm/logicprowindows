@@ -8,6 +8,7 @@
 #include "RegionDialogs.h"
 #include "GateDialog.h"
 #include "AnalysisDialog.h"
+#include "Melodyne.h"
 #include "StepSeq.h"
 
 // what the Tracks area and the mixer ask the main window to do with channels (add, remove, copy, presets)
@@ -1037,6 +1038,11 @@ private:
     void openEventFx (int id);
     static juce::Rectangle<int> fxBadge (juce::Rectangle<int> rc) { return { rc.getRight() - 24, rc.getBottom() - 16, 20, 13 }; }
 
+    // Melodyne ile düzenle (Ctrl+M): ARA 2 when the build and the plug-in have it, Transfer otherwise (Melodyne.h)
+    void melodyneEdit();
+    void melodyneApply (juce::AudioBuffer<float> audio);
+    void closeMelodyne();
+
     // Reverse Reverb: implemented in ReverseOps.h
     const RevSetup* revOf (const Clip& c) const;
     void openReverse (const Clip& c);
@@ -1197,6 +1203,10 @@ private:
     SilenceView::Params silenceParams;  // the last Strip Silence settings
     RevParams gateParams;               // the last Ritmik Gate settings
     std::unique_ptr<MidiEditorWindow> midiEditor; // piano roll / step sequencer of one MIDI region
+    std::shared_ptr<melodyne::Session> melSession; // before the window: the editor goes before the plug-in
+    std::unique_ptr<melodyne::Window> melWindow;
+    int melClip = 0;       // the region being edited in Melodyne
+    double melRate = 0.0;  // its audio's sample rate
     juce::Point<int> menuScreenPos;
     bool zoomDrag = false;
     double pps = 80.0, viewStart = 0.0;

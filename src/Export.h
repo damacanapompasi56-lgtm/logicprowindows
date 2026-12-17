@@ -347,11 +347,14 @@ public:
         rate.setSelectedItemIndex (ri, juce::dontSendNotification);
 
         range.addItem (tr ("Tüm proje"), 1);
+        // "Seçili alan": the Cycle (loop) range when there is one, otherwise the span of the selected regions
+        range.addItem (tr ("Seçili alan"), 4);
         range.addItem (tr ("Seçili region'lar"), 2);
-        range.addItem ("Cycle", 3);
+        range.addItem (tr ("Cycle / loop aralığı"), 3);
+        range.setItemEnabled (4, r.sel || r.cycle);
         range.setItemEnabled (2, r.sel);
         range.setItemEnabled (3, r.cycle);
-        range.setSelectedId (1, juce::dontSendNotification);
+        range.setSelectedId (r.sel || r.cycle ? 4 : 1, juce::dontSendNotification); // a selection or a cycle: export that
         range.onChange = [this] { repaint(); };
 
         tail.addItemList ({ tr ("Kuyruk yok"), tr ("+2 sn kuyruk"), tr ("+5 sn kuyruk"), tr ("+10 sn kuyruk") }, 1);
@@ -605,6 +608,10 @@ private:
         {
             case 2:  a = ranges.selStart; b = ranges.selEnd + t; break;
             case 3:  a = ranges.cycleStart; b = ranges.cycleEnd; break; // a cycle is exact: no tail
+            case 4:
+                if (ranges.cycle) { a = ranges.cycleStart; b = ranges.cycleEnd; }
+                else { a = ranges.selStart; b = ranges.selEnd + t; }
+                break;
             default: a = 0.0; b = ranges.projectEnd + t; break;
         }
     }
@@ -614,7 +621,8 @@ private:
         double a, b;
         rangeOf (a, b);
         auto mmss = [] (double s) { return juce::String ((int) s / 60) + ":" + juce::String ((int) s % 60).paddedLeft ('0', 2); };
-        return mmss (a) + tr (" – ") + mmss (b) + "  (" + juce::String (b - a, 1) + tr (" sn)");
+        const auto from = range.getSelectedId() == 4 ? (ranges.cycle ? juce::String ("Cycle: ") : tr ("Seçili region'lar: ")) : juce::String();
+        return from + mmss (a) + tr (" – ") + mmss (b) + "  (" + juce::String (b - a, 1) + tr (" sn)");
     }
 
     exporter::Settings settingsNow() const

@@ -8,7 +8,7 @@ enum Cmd
     cmdNew = 1, cmdOpen, cmdSave, cmdSaveAs, cmdBounce, cmdQuit, cmdUndo, cmdRedo, cmdImport, cmdPlay, cmdRecord,
     cmdToggleMixer, cmdToggleTracks, cmdToolSelect, cmdToolCut, cmdTap, cmdMetronome, cmdSettings, cmdHome,
     cmdSplit, cmdJoin, cmdMuteRegion, cmdLoopRegion, cmdDelete, cmdSelectAll, cmdCopy, cmdPaste, cmdDuplicate,
-    cmdStartPage, cmdAbout, cmdRepeat, cmdMarker, cmdCycle,
+    cmdStartPage, cmdAbout, cmdRepeat, cmdMarker, cmdCycle, cmdMelodyne,
     numCmds
 };
 
@@ -42,6 +42,7 @@ public:
             { cmdMuteRegion, "Region sessiz", K ('m', 0, 0) }, { cmdLoopRegion, "Region loop", K ('l', 0, 0) },
             { cmdRepeat, "Region tekrarla", K ('r', cmd, 0) }, { cmdMarker, "Marker ekle", K ('m', cmd | shift, 0) },
             { cmdCycle, u8"Cycle aç / kapat", K ('c', shift, 0) },
+            { cmdMelodyne, u8"Melodyne ile düzenle", K ('m', cmd, 0) },
             { cmdDelete, "Sil", K (K::deleteKey, 0, 0) }, { cmdSelectAll, u8"Tümünü seç", K ('a', cmd, 0) },
             { cmdCopy, "Kopyala", K ('c', cmd, 0) }, { cmdPaste, u8"Yapıştır", K ('v', cmd, 0) },
             { cmdDuplicate, u8"Çoğalt", K ('d', cmd, 0) } };

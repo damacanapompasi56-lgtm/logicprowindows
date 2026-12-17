@@ -64,10 +64,38 @@ namespace sandbox
             killWorkerProcess();
         }
 
-        bool start()
+        // the host of a sandboxed plug-in is this same exe (MasallahStudio.exe --mssandbox:<pipe>): it is in the build
+        // output, the Setup and the portable folder by construction. starts it, then waits for its "hello" (its message
+        // loop runs and it can load plug-ins); false with the reason if any of that fails, nothing is left running
+        bool start (juce::String& error)
         {
             const auto exe = juce::File::getSpecialLocation (juce::File::currentExecutableFile);
-            return launchWorkerProcess (exe, uid, 15000, 0);
+            crash::step (crash::u8 ("Korumalı işlem: host exe ") + exe.getFullPathName());
+            if (! exe.existsAsFile())
+            {
+                error = juce::String::fromUTF8 ("Korumalı mod için program dosyası bulunamadı: ") + exe.getFullPathName();
+                crash::step (error);
+                return false;
+            }
+            if (! launchWorkerProcess (exe, uid, 15000, 0))
+            {
+                error = juce::String::fromUTF8 ("Korumalı plug-in işlemi başlatılamadı (") + exe.getFileName() + ")";
+                crash::step (error);
+                return false;
+            }
+            crash::step (crash::u8 ("Korumalı işlem başlatıldı, yanıt bekleniyor"));
+            const auto r = request (msg ("hello"), 10000);
+            if (! r.isValid() || ! (bool) r["ok"])
+            {
+                error = lost ? juce::String::fromUTF8 ("Korumalı plug-in işlemi açılışta kapandı")
+                             : juce::String::fromUTF8 ("Korumalı plug-in işlemi yanıt vermedi (10 sn)");
+                crash::step (error);
+                lost = true;
+                killWorkerProcess();
+                return false;
+            }
+            crash::step (crash::u8 ("Korumalı işlem hazır, pid ") + r["pid"].toString());
+            return true;
         }
 
         // sends and waits for the answer (any thread but the child's); an invalid tree on timeout or a lost process
@@ -171,13 +199,10 @@ namespace sandbox
         // stay responsive). nullptr with a reason when anything fails
         static std::unique_ptr<Plugin> create (const juce::PluginDescription& d, double rate, int block, juce::String& error)
         {
-            crash::note (tr ("Korumalı işlem başlatılıyor: ") + d.name);
+            crash::step (tr ("Korumalı işlem başlatılıyor: ") + d.name + " (" + d.manufacturerName + ")");
             auto proc = std::make_unique<Process>();
-            if (! proc->start())
-            {
-                error = juce::String::fromUTF8 ("Korumalı plug-in işlemi başlatılamadı");
-                return nullptr;
-            }
+            if (! proc->start (error))
+                return nullptr; // the reason is in `error`; the slot stays as it was
 
             static std::atomic<int> counter { 0 };
             const auto base = "MSSB_" + juce::String::toHexString ((juce::int64) juce::Time::currentTimeMillis()) + "_" + juce::String (++counter)
@@ -188,6 +213,7 @@ namespace sandbox
                 || ! doneEv->create ((base + "_d").toRawUTF8()))
             {
                 error = juce::String::fromUTF8 ("Paylaşımlı bellek açılamadı");
+                crash::step (error);
                 return nullptr;
             }
             new (shm->data()) Shared(); // zeroed atomics
@@ -197,18 +223,22 @@ namespace sandbox
             m.setProperty ("rate", rate, nullptr);
             m.setProperty ("block", block, nullptr);
             m.setProperty ("shm", base, nullptr);
+            crash::step (crash::u8 ("Korumalı işleme yükleme isteği: ") + d.name);
             const auto r = proc->request (m, 90000);
             if (! r.isValid())
             {
                 error = proc->lost ? juce::String::fromUTF8 ("Plug-in yüklenirken korumalı işlem çöktü")
                                    : juce::String::fromUTF8 ("Plug-in yanıt vermiyor (yükleme zaman aşımı)");
+                crash::step (error + ": " + d.name);
                 return nullptr;
             }
             if (! (bool) r["ok"])
             {
                 error = r["error"].toString();
+                crash::step (crash::u8 ("Korumalı işlem plug-in'i yükleyemedi: ") + d.name + ": " + error);
                 return nullptr;
             }
+            crash::step (crash::u8 ("Korumalı işlemde instance hazır: ") + d.name);
             return std::unique_ptr<Plugin> (new Plugin (d, r, std::move (proc), std::move (shm), std::move (reqEv), std::move (doneEv)));
         }
 
@@ -220,6 +250,13 @@ namespace sandbox
 
         // the process died or stopped answering: the engine treats the insert as crashed
         bool failed() const { return dead.load(); }
+
+        // message thread, once the insert is made: starts watching the plug-in's own parameter changes and the process
+        // (the object itself may be built on a loading thread, where no timer may start)
+        void attach()
+        {
+            if (! timerRunning && juce::MessageManager::existsAndIsCurrentThread()) { startTimerHz (30); timerRunning = true; }
+        }
 
         // --- AudioPluginInstance ---
         void fillInPluginDescription (juce::PluginDescription& d) const override { d = desc; }
@@ -469,12 +506,16 @@ namespace sandbox
         explicit Editor (Plugin& p) : AudioProcessorEditor (p), owner (p)
         {
             setOpaque (true);
-            const auto r = owner.process().request (msg ("openEditor"), 15000);
+            crash::step (crash::u8 ("Korumalı editör isteniyor: ") + owner.getName());
+            const auto r = owner.process().request (msg ("openEditor"), 8000);
             int w = (int) r.getProperty ("w", 420), h = (int) r.getProperty ("h", 140);
            #if JUCE_WINDOWS
-            if (const auto handle = (juce::int64) r.getProperty ("hwnd", 0); handle != 0)
+            const auto handle = (juce::int64) r.getProperty ("hwnd", 0);
+            void* hwnd = (void*) (juce::pointer_sized_int) handle;
+            if (handle != 0 && ipc::windowExists (hwnd))
             {
-                host.setHWND ((void*) (juce::pointer_sized_int) handle);
+                crash::step (crash::u8 ("Korumalı editör penceresi gömülüyor: ") + owner.getName());
+                host.setHWND (hwnd);
                 addAndMakeVisible (host);
             }
             else
@@ -555,7 +596,8 @@ namespace sandbox
         {
             const auto cmd = m["cmd"].toString();
             juce::ValueTree r ("r");
-            if (cmd == "load")             load (m, r);
+            if (cmd == "hello")            { r.setProperty ("ok", true, nullptr); r.setProperty ("pid", ipc::currentProcessId(), nullptr); }
+            else if (cmd == "load")        load (m, r);
             else if (cmd == "prepare")     prepare (m, r);
             else if (cmd == "release")     { if (plugin != nullptr) { const juce::ScopedLock sl (plugin->getCallbackLock()); plugin->releaseResources(); } return; }
             else if (cmd == "getState")    { juce::MemoryBlock mb; if (plugin != nullptr) plugin->getStateInformation (mb); r.setProperty ("data", juce::var (mb), nullptr); }
@@ -577,6 +619,7 @@ namespace sandbox
             if (auto xml = juce::parseXML (m["desc"].toString())) d.loadFromXml (*xml);
             crash::start (tr ("korumalı plug-in: ") + d.name + " (" + d.manufacturerName + ")");
             crash::setThreadRole ("arayüz (korumalı)");
+            crash::step (crash::u8 ("Korumalı işlem: plug-in yükleniyor ") + d.fileOrIdentifier);
 
             const auto base = m["shm"].toString();
             if (! shm.open (base.toRawUTF8(), sizeof (Shared)) || ! reqEv.open ((base + "_q").toRawUTF8())
@@ -600,6 +643,7 @@ namespace sandbox
             }
             crash::reinstall();
 
+            plugin->disableNonMainBuses(); // multi-output instruments: only the main pair (else 16-64 channels and a refusal)
             auto layout = plugin->getBusesLayout(); // stereo main buses, as in the main program
             if (! layout.inputBuses.isEmpty())  layout.inputBuses.getReference (0) = juce::AudioChannelSet::stereo();
             if (! layout.outputBuses.isEmpty()) layout.outputBuses.getReference (0) = juce::AudioChannelSet::stereo();
@@ -742,7 +786,7 @@ namespace sandbox
             {
                 juce::AudioProcessorEditor* e = nullptr;
                 juce::String error;
-                crash::guarded (tr ("Plug-in arayüzü açılıyor"), [&] { e = plugin->createEditorIfNeeded(); }, &error);
+                crash::guarded (tr ("Plug-in arayüzü açılıyor (korumalı)"), [&] { e = plugin->createEditorIfNeeded(); }, &error);
                 if (e == nullptr) e = new juce::GenericAudioProcessorEditor (*plugin);
                 editor.reset (e);
                 holder = std::make_unique<juce::Component>();
@@ -800,6 +844,18 @@ namespace sandbox
 
     // the command-line switch of a sandbox process
     inline bool isWorkerCommandLine (const juce::String& commandLine) { return commandLine.contains (juce::String ("--") + uid + ":"); }
+
+    // --sandboxtest (build workflow, and anyone checking an install): the sandbox host starts from this exe's folder and
+    // answers. no plug-in needed
+    inline bool hostTest (juce::String& result)
+    {
+        Process p;
+        juce::String error;
+        const bool ok = p.start (error);
+        result = ok ? juce::String ("sandbox host ok: ") + juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName()
+                    : error;
+        return ok;
+    }
 
     // end-to-end check of protected mode with a test plug-in (env MS_TEST_VST3 = path of a VST3 with the parameters
     // gain, crash, hang): sound through the other process, parameters, state, latency, then a crash and a hang

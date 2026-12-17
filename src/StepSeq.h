@@ -522,19 +522,20 @@ private:
     {
         auto* rack = drumRack();
         if (rack == nullptr) return;
-        if (auto src = host.engine->readSource (f))
+        if (auto src = host.engine->readSource (f); src != nullptr && src->audio.getNumSamples() > 1)
         {
-            rack->setSample (row, src, f);
+            rack->setSample (row, src, f, f.getFileNameWithoutExtension());
+            crash::step (crash::u8 ("Drum Rack: pad ") + juce::String (row + 1) + " <- " + f.getFullPathName());
             previewPad (row);
         }
+        else toast (f.getFileName() + tr (" okunamadı (desteklenen: WAV, AIFF, FLAC, MP3, OGG)"), Toasts::warning);
         repaint();
     }
 
+    // the pad's sound through the channel (its Drum Rack, inserts, fader): triggered straight in the Drum Rack
     void previewPad (int row)
     {
-        if (host.channel) host.engine->liveTarget = host.channel();
-        host.engine->uiMidi.addMessageToQueue (juce::MidiMessage::noteOn (1, DrumRack::firstNote + row, 0.9f)
-                                                   .withTimeStamp (juce::Time::getMillisecondCounterHiRes() * 0.001));
+        if (auto* ch = host.channel ? host.channel() : nullptr) host.engine->audition (*ch, DrumRack::firstNote + row, 0.9f, true);
     }
 
     void timerCallback() override

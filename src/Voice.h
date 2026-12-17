@@ -7,7 +7,8 @@
 
 // --- Sesli komut (Bölüm 9) -----------------------------------------------------------------------------------------
 // offline speech recognition with Vosk (libvosk + the small Turkish model, both in voice/ next to the exe or in
-// %APPDATA%/MasallahStudio/voice; the build puts them in the package, Settings > Sesli Komut can download them).
+// %APPDATA%/MasallahStudio/voice; the build puts them in the package; Settings > Sesli Komut can point at another
+// folder. nothing is downloaded while the program runs).
 // the recognizer only knows a fixed word list (the wake word, the command words and the Turkish numbers), so
 // singing or talking during a take is not taken for a command: only a short sentence after the wake word counts.
 // the microphone is opened in its own AudioDeviceManager (Windows Audio / shared mode), apart from the recording
@@ -302,8 +303,8 @@ public:
         switch (current)
         {
             case State::off:       return tr ("Kapalı");
-            case State::noLibrary: return tr ("Tanıma kütüphanesi (libvosk) bulunamadı");
-            case State::noModel:   return tr ("Türkçe ses modeli bulunamadı");
+            case State::noLibrary: return tr ("Tanıma kütüphanesi (libvosk) bulunamadı") + crash::u8 (" — Ayarlar > Sesli Komut > Klasörden seç");
+            case State::noModel:   return tr ("Türkçe ses modeli bulunamadı") + crash::u8 (" — Ayarlar > Sesli Komut > Klasörden seç");
             case State::noDevice:  return tr ("Mikrofon açılamadı: ") + problem;
             case State::loading:   return tr ("Model yükleniyor…");
             case State::listening: return prefs.voicePushToTalk() ? tr ("Hazır (bas-konuş)") : tr ("Dinliyor: \"") + prefs.voiceWake() + "\"";
@@ -323,6 +324,8 @@ public:
     void start()
     {
         stop();
+        voice::customFolder() = prefs.voiceFolder();
+        crash::step (crash::u8 ("Sesli komut başlatılıyor: ") + voice::describe());
         if (! vosk.lib && ! loadLibrary()) { setState (State::noLibrary); return; }
         const auto model = voice::findModel();
         if (! model.isDirectory()) { setState (State::noModel); return; }

@@ -188,6 +188,18 @@ public:
         syncSlots();
         syncSends();
 
+        // the channel's insert bypass (all its plug-ins dry at once; each keeps its own switch): the bar left of the slots
+        fxPower.setClickingTogglesState (true);
+        fxPower.setToggleState (c.fxBypass, juce::dontSendNotification);
+        fxPower.setTooltip (tr ("Bu kanalın tüm insert'lerini bypass et / geri al"));
+        fxPower.setWantsKeyboardFocus (false);
+        fxPower.onClick = [this]
+        {
+            flag (channel.fxBypass, fxPower.getToggleState());
+            for (auto* s : slots) s->repaint();
+        };
+        addAndMakeVisible (fxPower);
+
         mono.setClickingTogglesState (true);
         mono.setToggleState (c.mono, juce::dontSendNotification);
         mono.setIcon (icons::stereo (c.mono));
@@ -355,6 +367,7 @@ public:
                                      : channel.output != nullptr ? channel.output->name : juce::String ("Master"));
         mono.setToggleState (channel.mono, juce::dontSendNotification);
         mono.setIcon (icons::stereo (channel.mono));
+        fxPower.setToggleState (channel.fxBypass, juce::dontSendNotification);
         invert.setToggleState (channel.invert, juce::dontSendNotification);
         mute.setToggleState (channel.mute, juce::dontSendNotification);
         solo.setToggleState (channel.solo, juce::dontSendNotification);
@@ -417,13 +430,17 @@ public:
         if (eqKey != shownEq) { shownEq = eqKey; repaint (rows.eq); }
         if (slotsWanted() != slots.size()) { syncSlots(); if (onSlotsChanged) onSlotsChanged(); }
         if (sendsWanted() != sends.size()) { syncSends(); if (onSlotsChanged) onSlotsChanged(); }
+        if (fxPower.getToggleState() != channel.fxBypass.load()) fxPower.setToggleState (channel.fxBypass, juce::dontSendNotification);
         for (int i = 0; i < slots.size(); ++i)
         {
-            const auto st = slots[i]->state();
-            if ((int) slotStates.size() <= i) slotStates.resize ((size_t) i + 1);
+            const auto st = slots[i]->stateKey(); // a number, not a string: no allocation 30 times a second per slot
+            if ((int) slotStates.size() <= i) slotStates.resize ((size_t) i + 1, -1);
             if (st != slotStates[(size_t) i]) { slotStates[(size_t) i] = st; slots[i]->repaint(); }
         }
     }
+
+    // the mixer finished a resize: every strip draws its real background at once (no extra pause)
+    static void sizesSettled() { resizeSettle().last = 0; }
 
     bool isInterestedInFileDrag (const juce::StringArray& files) override
     {
@@ -462,6 +479,7 @@ public:
     // an image and reused; per frame only the EQ curve, the peak value and the meters are drawn on top
     void paint (juce::Graphics& g) override
     {
+        const prof::Scope p ("Strip::paint");
         // the cache is kept at the screen's real pixel size (sharp at 125-200 %). while the window, the split bar or the
         // strip width is being dragged the old picture is stretched; the real one is drawn once the size settles
         const float pixelScale = g.getInternalContext().getPhysicalPixelScaleFactor();
@@ -473,13 +491,22 @@ public:
         g.setImageResamplingQuality (sizeChanged ? juce::Graphics::lowResamplingQuality : juce::Graphics::mediumResamplingQuality);
         g.drawImage (bgCache, getLocalBounds().toFloat(), juce::RectanglePlacement::stretchToFit);
 
-        if (! rows.eq.isEmpty()) // the EQ curve, as the Channel EQ window has it
+        // most repaints are a meter: the EQ curve and the peak value are drawn only when their area is in the clip, and
+        // the curve is computed again only when the bands (or its area) change
+        if (! rows.eq.isEmpty() && g.clipRegionIntersects (rows.eq)) // the EQ curve, as the Channel EQ window has it
         {
             const auto eq = rows.eq.toFloat().reduced (3.0f);
             if (auto* insert = eqInsert())
             {
+                const auto key = eqSignature();
+                if (key != eqPathKey || eq != eqPathArea)
+                {
+                    eqPath = static_cast<ChannelEq*> (insert->plugin.get())->curve (eq);
+                    eqPathKey = key;
+                    eqPathArea = eq;
+                }
                 g.setColour (insert->bypass ? theme::dim : juce::Colour (0xff59b8ff));
-                g.strokePath (static_cast<ChannelEq*> (insert->plugin.get())->curve (eq), juce::PathStrokeType (1.3f));
+                g.strokePath (eqPath, juce::PathStrokeType (1.3f));
             }
             else
             {
@@ -489,14 +516,17 @@ public:
         }
 
         // highest level so far; click it (or the meter) to reset
-        const bool silent = peakMax <= -59.5f;
-        g.setColour (clipped || peakMax > 0.0f ? juce::Colour (0xffff5a4a) : silent ? theme::dim : juce::Colour (0xff6fe08a));
-        Fonts::drawTabular (g, silent ? juce::String ("-inf") : juce::String (peakMax, 1), peakBox.toFloat(),
-                            juce::Justification::centred, Fonts::medium (10.0f));
+        if (g.clipRegionIntersects (peakBox))
+        {
+            const bool silent = peakMax <= -59.5f;
+            g.setColour (clipped || peakMax > 0.0f ? juce::Colour (0xffff5a4a) : silent ? theme::dim : juce::Colour (0xff6fe08a));
+            Fonts::drawTabular (g, silent ? juce::String ("-inf") : juce::String (peakMax, 1), peakBox.toFloat(),
+                                juce::Justification::centred, Fonts::medium (10.0f));
+        }
 
         // segmented LED meter on the fader's own scale: green up to -12, yellow to -3, red above; unlit segments stay dark
         const int top = meterTop(), bottom = meterBottom();
-        if (bottom - top < 12) return;
+        if (bottom - top < 12 || ! g.clipRegionIntersects (meter.expanded (0, 6))) return;
         auto colourAt = [] (float db)
         {
             return db <= -12.0f ? juce::Colour (0xff3fcf5f) : db <= -3.0f ? juce::Colour (0xffe6d02a) : juce::Colour (0xffe8432f);
@@ -505,12 +535,12 @@ public:
         for (int side = 0; side < 2; ++side)
         {
             const int x = meter.getX() + side * (barW + 1);
-            for (int yy = bottom - 2; yy >= top; yy -= 3) // 2 px segments with 1 px between
+            for (size_t k = 0; k < segmentDb.size(); ++k) // 2 px segments with 1 px between; their levels come from resized()
             {
-                const float db = (float) fader.proportionOfLengthToValue ((float) (bottom - yy - 1) / (float) (bottom - top));
+                const float db = segmentDb[k];
                 if (db > level[side]) break;
                 g.setColour (colourAt (db));
-                g.fillRect (x, yy, barW, 2);
+                g.fillRect (x, bottom - 2 - 3 * (int) k, barW, 2);
             }
             if (hold[side] > -59.0f)
             {
@@ -541,8 +571,9 @@ public:
         auto ic = rows.icon;
         invert.setBounds (ic.removeFromRight (24).withSizeKeepingCentre (22, 16));
 
+        fxPower.setBounds (rows.fx.getX(), rows.fx.getY(), 12, juce::jmax (slotH - 1, rows.fx.getHeight() - 1));
         for (int i = 0; i < slots.size(); ++i)
-            slots[i]->setBounds (rows.fx.getX(), rows.fx.getY() + i * slotH, rows.fx.getWidth(), slotH - 1);
+            slots[i]->setBounds (rows.fx.getX() + 13, rows.fx.getY() + i * slotH, rows.fx.getWidth() - 13, slotH - 1);
         for (int i = 0; i < sends.size(); ++i)
             sends[i]->setBounds (rows.sends.getX(), rows.sends.getY() + i * slotH, rows.sends.getWidth(), slotH - 1);
 
@@ -582,6 +613,9 @@ public:
         const int top = fader.getY() + juce::roundToInt (fader.getPositionOfValue (6.0));
         const int bottom = fader.getY() + juce::roundToInt (fader.getPositionOfValue (-60.0));
         meter = juce::Rectangle<int>::leftTopRightBottom (fader.getRight() + 4, top, fader.getRight() + 4 + meterW, bottom);
+        segmentDb.clear(); // the level of every meter segment, worked out once per layout instead of every frame
+        for (int yy = bottom - 2; yy >= top && bottom > top; yy -= 3)
+            segmentDb.push_back ((float) fader.proportionOfLengthToValue ((float) (bottom - yy - 1) / (float) (bottom - top)));
         resizeSettle().touch(); // the background is redrawn once the size stops changing (see paint)
     }
 
@@ -859,6 +893,7 @@ private:
     juce::Label title;
     juce::TextButton input, output, invert, mute { "M" }, solo { "S" }, monitor { "I" }, arm { "R" }, group;
     IconButton mono { "Mono / Stereo", icons::stereo (false), juce::Colour (0xfff0a030) };
+    IconButton fxPower { "FX Bypass", icons::power(), juce::Colour (0xfff0a030) }; // lit = this channel's inserts bypassed
     AutoButton autoBtn { engine, doc, channel };
     std::vector<std::pair<Channel*, double>> gesture;
     bool dragging = false;
@@ -903,7 +938,11 @@ private:
     static constexpr int meterW = 11;
     int shownPeak = 0;
     juce::int64 shownEq = -1;
-    std::vector<juce::String> slotStates;
+    std::vector<juce::int64> slotStates;
+    std::vector<float> segmentDb;          // meter segment levels, bottom up
+    juce::Path eqPath;                     // the EQ curve as last computed
+    juce::int64 eqPathKey = -2;
+    juce::Rectangle<float> eqPathArea;
     int age[2] { 0, 0 };
     bool clipped = false;
 };
@@ -1032,7 +1071,7 @@ public:
 
     void refreshAll() { for (auto* s : strips) s->refresh(); }
 
-    void paint (juce::Graphics& g) override
+    void paintPanel (juce::Graphics& g)
     {
         g.fillAll (theme::bg);
         g.setGradientFill (juce::ColourGradient (theme::panel.brighter (0.05f), 0.0f, 0.0f, theme::panel.darker (0.05f), 0.0f,
@@ -1049,8 +1088,50 @@ public:
                     64, 0, 200, headerH, juce::Justification::centredLeft);
     }
 
+    // while the mixer is being sized (window edge, split bar) nothing inside is laid out or drawn again: a picture of
+    // it, taken once when the drag starts, is stretched to the new size. when the mouse is let go (and the size has
+    // stopped changing) everything is laid out once, at the final size
     void resized() override
     {
+        const auto size = getLocalBounds().getBottomRight();
+        const bool sizing = laidOut != juce::Point<int>() && size != laidOut && isShowing() && ! strips.isEmpty();
+        if (frozenView.isValid() || sizing)
+        {
+            if (frozenView.isNull()) freeze();
+            settle.startTimer (120);
+            repaint();
+            return;
+        }
+        layoutNow();
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        if (frozenView.isValid())
+        {
+            g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);
+            g.drawImage (frozenView, getLocalBounds().toFloat(), juce::RectanglePlacement::stretchToFit);
+            return;
+        }
+        paintPanel (g);
+    }
+
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+    {
+        const float d = w.deltaY != 0.0f ? w.deltaY : w.deltaX;
+        if (e.mods.isAltDown()) { setStripWidth (stripWidth + (d > 0.0f ? 8 : -8)); return; }
+        auto pos = viewport.getViewPosition();
+        pos.x = juce::jlimit (0, juce::jmax (0, content.getWidth() - viewport.getWidth()), pos.x - (int) (d * 300.0f));
+        viewport.setViewPosition (pos);
+    }
+
+    static constexpr int headerH = 24, labelWidth = 60;
+
+private:
+    void layoutNow()
+    {
+        const prof::Scope p ("MixerPanel::layout");
+        laidOut = getLocalBounds().getBottomRight();
         auto r = getLocalBounds();
         auto head = r.removeFromTop (headerH).reduced (6, 3);
         wider.setBounds (head.removeFromRight (22));
@@ -1068,18 +1149,41 @@ public:
             strips[i]->setBounds (i * w, 0, w, height); // the others run to the right and scroll
     }
 
-    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+    void freeze()
     {
-        const float d = w.deltaY != 0.0f ? w.deltaY : w.deltaX;
-        if (e.mods.isAltDown()) { setStripWidth (stripWidth + (d > 0.0f ? 8 : -8)); return; }
-        auto pos = viewport.getViewPosition();
-        pos.x = juce::jlimit (0, juce::jmax (0, content.getWidth() - viewport.getWidth()), pos.x - (int) (d * 300.0f));
-        viewport.setViewPosition (pos);
+        // the picture is of the last real layout (its old size), so it is taken without clipping to the new bounds
+        const float scale = juce::Component::getApproximateScaleFactorForComponent (this);
+        frozenView = createComponentSnapshot (juce::Rectangle<int> (0, 0, juce::jmax (1, laidOut.x), juce::jmax (1, laidOut.y)), false,
+                                              juce::jlimit (1.0f, 3.0f, scale));
+        frozenSince = juce::Time::getMillisecondCounter();
+        for (auto* c : getChildren())
+            if (c->isVisible()) { hidden.add (c); c->setVisible (false); }
     }
 
-    static constexpr int headerH = 24, labelWidth = 60;
+    void unfreeze()
+    {
+        frozenView = {};
+        for (auto& c : hidden) if (c != nullptr) c->setVisible (true);
+        hidden.clear();
+        layoutNow();
+        Strip::sizesSettled(); // the strips draw their real picture now, not after another pause
+        repaint();
+    }
 
-private:
+    struct Settle : juce::Timer
+    {
+        explicit Settle (MixerPanel& p) : owner (p) {}
+        void timerCallback() override
+        {
+            // still held (a window edge or the split bar): wait, but never longer than 10 s
+            const bool held = juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown();
+            if (held && juce::Time::getMillisecondCounter() - owner.frozenSince < 10000) return;
+            stopTimer();
+            owner.unfreeze();
+        }
+        MixerPanel& owner;
+    };
+
     // the strips' parent; right-click on the empty part right of the last strip adds a channel
     struct StripArea : juce::Component
     {
@@ -1142,6 +1246,11 @@ private:
     juce::OwnedArray<Strip> strips;
     IconButton narrower { tr ("Daralt"), icons::chevron (false) }, wider { tr ("Genişlet"), icons::chevron (true) };
     int stripWidth = 84;
+    juce::Point<int> laidOut;          // the size the children were last laid out for
+    juce::Image frozenView;            // valid while the mixer is being sized
+    juce::Array<juce::Component::SafePointer<juce::Component>> hidden;
+    juce::uint32 frozenSince = 0;
+    Settle settle { *this };           // last: its timer stops before the rest goes
 };
 
 // the split bar between Tracks and Mixer: drag to size the mixer
@@ -1176,13 +1285,33 @@ public:
         play.onClick = [this] { if (engine.playing) stopPressed(); else engine.play(); };
         stop.onClick = [this] { stopPressed(); };
         record.onClick = [this] { recordPressed(); };
-        metro.onClick = [this] { engine.metronome = ! engine.metronome; metro.setToggleState (engine.metronome, juce::dontSendNotification); };
-        tapBtn.onClick = [this] { time.tap(); };
+        // metronome: click = on/off, right-click = menu with Tap Tempo (and the click on/off)
+        metro.onClick = [this]
+        {
+            if (juce::ModifierKeys::currentModifiers.isPopupMenu()) { showMetroMenu(); return; }
+            engine.metronome = ! engine.metronome;
+            metro.setToggleState (engine.metronome, juce::dontSendNotification);
+        };
+        // "Hepsini bypass": every insert and Event FX of the project dry at once, again = back as it was (Studio One)
+        bypassAllBtn.setClickingTogglesState (false);
+        bypassAllBtn.setTooltip (tr ("Hepsini bypass: tüm insert'ler tek tıkla kapalı / tekrar tıkla geri al"));
+        bypassAllBtn.onClick = [this]
+        {
+            engine.bypassAll = ! engine.bypassAll;
+            bypassAllBtn.setToggleState (engine.bypassAll, juce::dontSendNotification);
+            crash::step (juce::String ("Hepsini bypass: ") + (engine.bypassAll ? "acik" : "kapali"));
+            mixerPanel.refreshAll();
+        };
         mixerBtn.onClick = [this] { perform (cmdToggleMixer); };
         tracksBtn.onClick = [this] { perform (cmdToggleTracks); };
-        browserBtn.onClick = [this] { showBrowser = ! showBrowser; browserBtn.setToggleState (showBrowser, juce::dontSendNotification); resized(); };
-        browserBtn.setTooltip (tr ("Sample tarayıcı"));
-        browserBtn.setToggleState (showBrowser, juce::dontSendNotification);
+        // Kütüphane: the sample browser slides in from the right as a floating panel (the window keeps its layout)
+        libraryBtn.setButtonText (tr ("Kütüphane"));
+        libraryBtn.setClickingTogglesState (false);
+        libraryBtn.setColour (juce::TextButton::buttonOnColourId, theme::accent);
+        libraryBtn.setTooltip (tr ("Sample kütüphanesi: arama, klasörler, önizleme, sürükle-bırak"));
+        libraryBtn.onClick = [this] { libraryDrawer.show (! libraryDrawer.isOpen()); };
+        libraryDrawer.onMoved = [this] { placeLibrary(); };
+        libraryDrawer.onToggled = [this] (bool on) { libraryBtn.setToggleState (on, juce::dontSendNotification); };
         browserPanel.onPreview = [this] (const juce::File& f)
         {
             if (auto src = engine.readSource (f))
@@ -1191,11 +1320,10 @@ public:
         pointerBtn.onClick = [this] { setTool (Timeline::pointer); };
         cutBtn.onClick = [this] { setTool (Timeline::scissors); };
 
-        metro.setTooltip ("Metronom");
         cycleBtn.setTooltip (tr ("Cycle: aralığı tekrar çal (Shift+C). Aralık: cetvelin üst şeridinde sürükleyin"));
         cycleBtn.onClick = [this] { timeline.toggleCycle(); };
         timeline.onCycle = [this] { cycleBtn.setToggleState (engine.cycle, juce::dontSendNotification); };
-        tapBtn.setTooltip ("Tap Tempo");
+        metro.setTooltip (tr ("Metronom (sağ tık: Tap Tempo)"));
         tracksBtn.setTooltip ("Tracks");
         mixerBtn.setTooltip ("Mixer");
         play.setTooltip (tr ("Çal / Durdur (Space)"));
@@ -1230,9 +1358,8 @@ public:
         setupActions();
         setTool (Timeline::pointer);
 
-        addChildComponent (browserPanel);
-        for (auto* c : std::initializer_list<juce::Component*> { &browserBtn, &tracksBtn, &mixerBtn, &pointerBtn, &cutBtn, &play, &stop,
-                                                                  &record, &metro, &cycleBtn, &time, &tapBtn, &micBtn, &perf, &scanBar })
+        for (auto* c : std::initializer_list<juce::Component*> { &libraryBtn, &tracksBtn, &mixerBtn, &pointerBtn, &cutBtn, &play, &stop,
+                                                                  &record, &metro, &cycleBtn, &bypassAllBtn, &time, &micBtn, &perf, &scanBar })
         {
             c->setWantsKeyboardFocus (false); // so Space and the other shortcuts stay with the window
             addAndMakeVisible (c);
@@ -1240,6 +1367,7 @@ public:
         addAndMakeVisible (timeline);
         addAndMakeVisible (mixerPanel);
         addAndMakeVisible (split);
+        addChildComponent (libraryDrawer); // over the tracks and the mixer, hidden until Kütüphane is pressed
         split.onDrag = [this] (int y)
         {
             const auto area = mainArea();
@@ -1269,6 +1397,9 @@ public:
         setSnapId (prefs.defaultSnap());
         mixerPanel.setStripWidth (prefs.stripWidth());
         engine.sandboxed = prefs.sandboxPlugins();
+        voice::customFolder() = prefs.voiceFolder();
+        crash::step (crash::u8 ("Ayarlar: korumalı mod ") + (engine.sandboxed ? "acik" : "kapali") + "  |  " + voice::describe()
+                     + "  |  debug.log: " + crash::debugLogFile().getFullPathName());
         applySignature();
         Toasts::get().host = this; // short notices at the bottom of the window
         setupVoice();
@@ -1575,7 +1706,7 @@ public:
 
         const int bh = 30;
         auto fit = [bh] (juce::Rectangle<int> a) { return a.withSizeKeepingCentre (a.getWidth(), bh); };
-        browserBtn.setBounds (fit (bar.removeFromLeft (38)));
+        libraryBtn.setBounds (fit (bar.removeFromLeft (92)));
         bar.removeFromLeft (8);
         tracksBtn.setBounds (fit (bar.removeFromLeft (38)));
         mixerBtn.setBounds (fit (bar.removeFromLeft (38)));
@@ -1583,28 +1714,26 @@ public:
         pointerBtn.setBounds (fit (bar.removeFromLeft (38)));
         cutBtn.setBounds (fit (bar.removeFromLeft (38)));
 
-        auto centre = juce::Rectangle<int> (0, bar.getY(), 5 * 40 + 12 + 380 + 8 + 34 + 6 + 34, bar.getHeight())
+        auto centre = juce::Rectangle<int> (0, bar.getY(), 5 * 40 + 6 + 34 + 12 + 380 + 8 + 34, bar.getHeight())
                           .withCentre ({ getWidth() / 2, bar.getCentreY() });
         play.setBounds (fit (centre.removeFromLeft (40)));
         stop.setBounds (fit (centre.removeFromLeft (40)));
         record.setBounds (fit (centre.removeFromLeft (40)));
         metro.setBounds (fit (centre.removeFromLeft (40)));
         cycleBtn.setBounds (fit (centre.removeFromLeft (40)));
+        centre.removeFromLeft (6);
+        bypassAllBtn.setBounds (fit (centre.removeFromLeft (34)));
         centre.removeFromLeft (12);
         time.setBounds (centre.removeFromLeft (380).withSizeKeepingCentre (380, 40));
         centre.removeFromLeft (8);
-        tapBtn.setBounds (fit (centre.removeFromLeft (34)));
-        centre.removeFromLeft (6);
         micBtn.setBounds (fit (centre.removeFromLeft (34)));
 
         perf.setBounds (status.reduced (6, 3).removeFromLeft (400));
         scanBar.setBounds (status.reduced (6, 5).removeFromRight (520));
         startPage.setBounds (getLocalBounds());
 
-        // the sample browser on the left (FL Studio style), then Tracks on top, the mixer below (Studio One style)
+        // Tracks on top, the mixer below (Studio One style); the Kütüphane panel floats over them on the right
         auto area = r;
-        browserPanel.setVisible (showBrowser);
-        if (showBrowser) browserPanel.setBounds (area.removeFromLeft (juce::jlimit (220, 340, getWidth() / 5)));
         timeline.setVisible (showTracks);
         mixerPanel.setVisible (showMixer);
         split.setVisible (showTracks && showMixer);
@@ -1617,6 +1746,72 @@ public:
         }
         else if (showMixer) mixerPanel.setBounds (area);
         else timeline.setBounds (area);
+        placeLibrary();
+    }
+
+    // the floating Kütüphane panel: right edge of the work area, slid in by its animation
+    void placeLibrary()
+    {
+        const auto area = mainArea();
+        const int w = juce::jlimit (320, 440, getWidth() / 4) + LibraryDrawer::shadowW;
+        const int x = area.getRight() - juce::roundToInt ((float) w * libraryDrawer.shown());
+        libraryDrawer.setBounds (x, area.getY(), w, area.getHeight());
+        if (libraryDrawer.isVisible()) libraryDrawer.toFront (false);
+    }
+
+    // right-click on the metronome: Tap Tempo (a small panel: every click on TAP sets the tempo), and the click itself
+    void showMetroMenu()
+    {
+        juce::PopupMenu m;
+        m.addItem ("Tap Tempo", [this] { showTapPanel(); });
+        m.addItem (tr ("Metronom"), true, engine.metronome, [this]
+        {
+            engine.metronome = ! engine.metronome;
+            metro.setToggleState (engine.metronome, juce::dontSendNotification);
+        });
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (metro));
+    }
+
+    struct TapPanel : juce::Component, private juce::Timer
+    {
+        TapPanel (Lcd& l, Engine& e) : lcd (l), engine (e)
+        {
+            tap.setButtonText ("TAP");
+            tap.setWantsKeyboardFocus (false);
+            tap.setTriggeredOnMouseDown (true); // the beat is the press, not the release
+            tap.onClick = [this] { lcd.tap(); taps++; repaint(); };
+            addAndMakeVisible (tap);
+            setSize (220, 112);
+            startTimerHz (10);
+        }
+        void paint (juce::Graphics& g) override
+        {
+            g.setColour (theme::text);
+            Fonts::drawTabular (g, juce::String (engine.bpm.load(), 1) + " BPM", getLocalBounds().removeFromTop (40).toFloat(),
+                                juce::Justification::centred, Fonts::medium (22.0f));
+            g.setColour (theme::dim);
+            g.setFont (Fonts::regular (11.0f));
+            g.drawText (taps < 2 ? tr ("Ritimde tıklayın (Space de olur)") : tr ("Tempo güncellendi"),
+                        getLocalBounds().removeFromBottom (18), juce::Justification::centred);
+        }
+        void resized() override { tap.setBounds (getLocalBounds().reduced (12, 0).withTrimmedTop (42).withTrimmedBottom (22)); }
+        bool keyPressed (const juce::KeyPress& k) override
+        {
+            if (k == juce::KeyPress (' ')) { tap.triggerClick(); return true; }
+            return false;
+        }
+        void timerCallback() override { repaint (getLocalBounds().removeFromTop (40)); }
+        Lcd& lcd;
+        Engine& engine;
+        juce::TextButton tap;
+        int taps = 0;
+    };
+
+    void showTapPanel()
+    {
+        auto panel = std::make_unique<TapPanel> (time, engine);
+        panel->setWantsKeyboardFocus (true);
+        juce::CallOutBox::launchAsynchronously (std::move (panel), metro.getScreenBounds(), nullptr);
     }
 
 private:
@@ -1798,7 +1993,9 @@ private:
                                                 this, juce::ModalCallbackFunction::create ([safe, ch = &c] (int ok)
             {
                 if (ok == 0 || safe == nullptr || ! safe->engine.owns (ch)) return;
+                crash::step (crash::u8 ("Kanal siliniyor: ") + ch->name);
                 safe->doc.clear(); // undo steps point at the channel
+                safe->closeRetired (true); // replaced instruments: their hidden windows point at the channel too
                 safe->dropViews(); // views go before the channel they point to
                 safe->engine.remove (*ch);
                 safe->doc.touch();
@@ -1822,7 +2019,8 @@ private:
             juce::Component::SafePointer<Mixer> safe (this);
             showPluginPicker (library, target, c.instrument != nullptr, true, [safe, ch = &c] (const juce::PluginDescription& d)
             {
-                if (safe == nullptr) return;
+                if (safe == nullptr || ! safe->engine.owns (ch)) return;
+                crash::step (crash::u8 ("Enstrüman seçildi: ") + d.name + " -> " + ch->name);
                 safe->engine.loadInsertAsync (safe->library.format, d, [safe, ch, name = d.name] (std::unique_ptr<Insert> made, const juce::String& error)
                 {
                     if (safe == nullptr || ! safe->engine.owns (ch)) return;
@@ -1839,8 +2037,13 @@ private:
                     juce::MessageManager::callAsync ([safe, ch]
                     {
                         if (safe == nullptr || ! safe->engine.owns (ch)) return;
-                        if (auto& i = ch->instrument; i != nullptr && i->plugin != nullptr && ! i->crashed && i->plugin->hasEditor())
-                            safe->actions.showInstrument (*ch);
+                        auto& i = ch->instrument;
+                        if (i == nullptr || i->plugin == nullptr || i->crashed) return;
+                        if (i->sandbox != nullptr && i->sandbox->failed()) return; // its process is gone: nothing to show
+                        bool editor = false;
+                        if (i->sandbox != nullptr) editor = i->plugin->hasEditor();
+                        else crash::guarded (tr ("Plug-in editörü var mı: ") + i->plugin->getName(), [&] { editor = i->plugin->hasEditor(); });
+                        if (editor) safe->actions.showInstrument (*ch);
                     });
                 });
             },
@@ -2225,11 +2428,18 @@ private:
 
     void timerCallback() override
     {
-        mixerPanel.tick();
+        const prof::Scope whole ("Mixer::timer (toplam)");
+        ++ticks;
+        {
+            const prof::Scope p ("Mixer: strip tick (meter)");
+            mixerPanel.tick();
+        }
         engine.service(); // plug-ins that were taken out: swapped once they have faded
         if (! retired.empty()) closeRetired();
-        if (engine.takeEdited()) doc.touch(); // changes made in a plug-in's own window
-        if (++ticks % 15 == 0 && engine.refreshFx()) // twice a second: Event FX changes into their regions
+        // the checks below walk every insert (dynamic_cast, atomics): 10 times a second is plenty
+        if (ticks % 3 == 0)
+            if (engine.takeEdited()) doc.touch(); // changes made in a plug-in's own window
+        if (ticks % 15 == 0 && engine.refreshFx()) // twice a second: Event FX changes into their regions
         {
             doc.touch();
             timeline.reloadClips();
@@ -2241,7 +2451,7 @@ private:
             engine.fxProblems.clear();
         }
 
-        if (const auto name = engine.takeCrashed(); name.isNotEmpty())
+        if (const auto name = ticks % 3 == 0 ? engine.takeCrashed() : juce::String(); name.isNotEmpty())
         {
             mixerPanel.refreshAll();
             crash::note (tr ("Plug-in kapatıldı: ") + name);
@@ -2250,22 +2460,32 @@ private:
                    Toasts::error);
         }
 
-        if (showTracks) timeline.tick();
-        scanBar.setVisible (library.scanning());
-        if (library.scanning()) scanBar.setTextToDisplay (tr ("Plug-in taranıyor: ") + library.scanStatus());
+        if (showTracks)
+        {
+            const prof::Scope p ("Mixer: timeline tick");
+            timeline.tick();
+        }
         play.setToggleState (engine.playing, juce::dontSendNotification);
         record.setToggleState (engine.recording, juce::dontSendNotification);
         metro.setToggleState (engine.metronome, juce::dontSendNotification);
         cycleBtn.setToggleState (engine.cycle, juce::dontSendNotification);
 
-        const auto title = juce::String (APP_NAME) + " - " + (projectFile == juce::File() ? tr ("Adsız")
-                                                                                           : projectFile.getFileNameWithoutExtension())
-                           + (doc.dirty ? " *" : "");
-        if (title != shownTitle)
+        if (ticks % 10 == 0) // the scan status and the window title: 3 times a second (strings, no hurry)
         {
-            shownTitle = title;
-            if (auto* window = getTopLevelComponent()) window->setName (title);
+            const bool scanning = library.scanning();
+            if (scanBar.isVisible() != scanning) scanBar.setVisible (scanning);
+            if (scanning) scanBar.setTextToDisplay (tr ("Plug-in taranıyor: ") + library.scanStatus());
+
+            const auto title = juce::String (APP_NAME) + " - " + (projectFile == juce::File() ? tr ("Adsız")
+                                                                                               : projectFile.getFileNameWithoutExtension())
+                               + (doc.dirty ? " *" : "");
+            if (title != shownTitle)
+            {
+                shownTitle = title;
+                if (auto* window = getTopLevelComponent()) window->setName (title);
+            }
         }
+        if (prof::enabled()) prof::report();
     }
 
     static constexpr int numSigs = 15;
@@ -2290,18 +2510,19 @@ private:
         record { tr ("Kayıt"), icons::record(), juce::Colour (0xffe8484a) },
         metro { "Metronom", icons::metronome(), juce::Colour (0xfff0a030) },
         cycleBtn { "Cycle", icons::cycle(), juce::Colour (0xfff0b030) },
-        tapBtn { "Tap Tempo", icons::tap(), juce::Colour (0xfff0a030) };
+        bypassAllBtn { tr ("Hepsini bypass"), icons::power(), juce::Colour (0xfff0a030) }; // lit = every insert bypassed
     Lcd time { engine };
     PerfPanel perf { engine, devices };
     juce::ProgressBar scanBar { library.progress }; // plug-in scan, shown only while it runs
-    bool showTracks = true, showMixer = false, showBrowser = true;
+    bool showTracks = true, showMixer = false;
     double mixerShare = 0.45;
     int ticks = 0;
     juce::RecentlyOpenedFilesList recent; // before the start page, which lists it
     Prefs prefs;
     SoundBrowser browserPanel { prefs };
     juce::String shownFolders { prefs.libraryFolders().joinIntoString ("|") };
-    IconButton browserBtn { tr ("Tarayıcı"), icons::browser(), juce::Colour (0xff5aa8ff) };
+    LibraryDrawer libraryDrawer { browserPanel }; // after browserPanel, which it shows
+    juce::TextButton libraryBtn;
     IconButton micBtn { tr ("Sesli komut"), icons::mic(), juce::Colour (0xff4cd07d) };
     VoiceControl voice { prefs };
     std::vector<std::pair<Channel*, int>> lastTakes; // the regions of the last recording
@@ -2327,12 +2548,12 @@ private:
         if (old != nullptr) retired.push_back ({ juce::Time::getMillisecondCounter(), std::move (old) });
     }
 
-    void closeRetired()
+    void closeRetired (bool all = false)
     {
         const auto now = juce::Time::getMillisecondCounter();
         for (size_t i = 0; i < retired.size();)
         {
-            if (now - retired[i].since < 3000) { ++i; continue; }
+            if (! all && now - retired[i].since < 3000) { ++i; continue; }
             auto old = std::move (retired[i].insert);
             retired.erase (retired.begin() + (std::ptrdiff_t) i);
             if (old->sandbox == nullptr && ! crash::guarded (tr ("Eski enstrüman kapatılıyor"), [&] { old->window.reset(); old->plugin.reset(); }))

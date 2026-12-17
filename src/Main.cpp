@@ -21,16 +21,33 @@ public:
         if (sandbox::isWorkerCommandLine (commandLine)) // one sandboxed plug-in (Ayarlar > Plug-in'ler > korumalı mod)
         {
             crash::start (tr ("korumalı plug-in işlemi"));
+            crash::setThreadRole ("arayüz (korumalı)");
             worker = std::make_unique<sandbox::Worker>();
             if (! worker->initialiseFromCommandLine (commandLine, sandbox::uid, 15000))
+            {
+                crash::step (crash::u8 ("Korumalı işlem ana programa bağlanamadı, kapanıyor"));
                 std::_Exit (0);
+            }
+            crash::step (crash::u8 ("Korumalı işlem ana programa bağlandı"));
             return;
         }
 
         // every crash from here on goes into %APPDATA%/<APP_NAME>/crash.log with its stack trace and the last steps
         crash::start ("ana program");
         crash::setThreadRole ("arayüz");
-        crash::note ("Program başladı");
+        appDataFolder().getChildFile ("dumps").createDirectory(); // Windows Error Reporting puts its dumps here (Setup)
+        crash::step (crash::u8 ("Program başladı: ") + juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName()
+                     + "  " + juce::SystemStats::getOperatingSystemName());
+        if (commandLine.contains ("--sandboxtest")) // the sandbox host starts from this folder and answers
+        {
+            juce::String result;
+            const bool ok = sandbox::hostTest (result);
+            std::printf ("%s\n", result.toRawUTF8());
+            std::fflush (stdout);
+            setApplicationReturnValue (ok ? 0 : 1);
+            quit();
+            return;
+        }
         if (commandLine.contains ("--crashtest")) // checks that the crash report is written
         {
             crash::note ("--crashtest: bilerek çökertiliyor");
@@ -54,6 +71,7 @@ public:
             run ("beat", BeatTest::run());
             run ("voice", voice::selfTest());
             run ("export", exportSelfTest());
+            std::printf ("selftest melodyne %s\n", MS_ARA ? "ARA 2 host derlendi (ARA modu)" : "ARA SDK yok: yalnizca Transfer modu");
             if (const auto vst = juce::SystemStats::getEnvironmentVariable ("MS_TEST_VST3", {}); vst.isNotEmpty())
             {
                 run ("sandbox", sandbox::selfTest (vst));

@@ -21,6 +21,19 @@ project(${APP_TARGET} VERSION ${APP_VERSION} LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# ARA 2 hosting (Melodyne ile düzenle): on when Celemony's ARA SDK is found (the build workflow clones it into ARA_SDK/;
+# by hand: git clone --recursive --branch releases/2.2.0 https://github.com/Celemony/ARA_SDK.git). without it Melodyne
+# opens in Transfer mode
+set(ARA_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ARA_SDK" CACHE PATH "ARA SDK folder (with ARA_API and ARA_Library)")
+if(EXISTS "${ARA_SDK_DIR}/ARA_API/ARAInterface.h" AND EXISTS "${ARA_SDK_DIR}/ARA_Library")
+    set(APP_ARA ON)
+    set(JUCE_GLOBAL_ARA_SDK_PATH "${ARA_SDK_DIR}")
+    message(STATUS "ARA SDK: ${ARA_SDK_DIR} - ARA 2 host on (Melodyne in ARA mode)")
+else()
+    set(APP_ARA OFF)
+    message(STATUS "ARA SDK not found at ${ARA_SDK_DIR} - ARA host off (Melodyne in Transfer mode)")
+endif()
+
 include(FetchContent)
 FetchContent_Declare(JUCE
     GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
@@ -60,6 +73,9 @@ target_include_directories(${APP_TARGET} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ge
 target_compile_definitions(${APP_TARGET} PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
     JUCE_ASIO=1 JUCE_USE_MP3AUDIOFORMAT=1 JUCE_PLUGINHOST_VST3=1
     JUCE_DISPLAY_SPLASH_SCREEN=0)
+if(APP_ARA)
+    target_compile_definitions(${APP_TARGET} PRIVATE JUCE_PLUGINHOST_ARA=1)
+endif()
 target_compile_options(${APP_TARGET} PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /Zi>) # UTF-8 sources; debug info for crash.log stack traces
 if(MSVC)
