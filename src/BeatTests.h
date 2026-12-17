@@ -104,6 +104,7 @@ struct BeatTest
                             m->notes.end());
             c[0].midi = m;
             e.setClips (drums, c);
+            for (int i = 0; i < 300; ++i) e.render (512); // let the step sequencer's pad previews ring out
             e.locate (0.0);
             e.playing = true;
             float before = 0.0f, at = 0.0f;
