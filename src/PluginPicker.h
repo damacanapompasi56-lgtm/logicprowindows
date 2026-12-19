@@ -42,9 +42,13 @@ public:
             l->getViewport()->setScrollBarThickness (8);
             addAndMakeVisible (*l);
         }
+        // list modelleri owner işaretçisini kullanır (getNumRows → owner->makerNames/shown),
+        // dolayısıyla atama setModel'den önce olmalı: setModel eşzamanlı updateContent()->getNumRows()
+        // çağırır ve henüz atanmamış owner üzerinden null işaretçi okunup program çöker
+        makerModel.owner = pluginModel.owner = this;
+
         makers.setModel (&makerModel);
         plugins.setModel (&pluginModel);
-        makerModel.owner = pluginModel.owner = this;
 
         removeBtn.setVisible (canRemove);
         removeBtn.onClick = [this] { auto f = onRemove; close(); if (f) f(); };

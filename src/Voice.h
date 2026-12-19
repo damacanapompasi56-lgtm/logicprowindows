@@ -312,6 +312,14 @@ public:
         return {};
     }
 
+    // full diagnostic: paths searched, what was found, the last error (shown in Ayarlar > Sesli Komut)
+    juce::String diagnostic() const
+    {
+        juce::String s = voice::diagnostic();
+        if (problem.isNotEmpty()) s << juce::newLine << juce::newLine << "Son hata: " << problem;
+        return s;
+    }
+
     // Duyarlılık (0..100): the input gain, −18..+18 dB
     void setSensitivity (int percent) { sensitivity = percent; }
 
@@ -328,7 +336,7 @@ public:
         crash::step (crash::u8 ("Sesli komut başlatılıyor: ") + voice::describe());
         if (! vosk.lib && ! loadLibrary()) { setState (State::noLibrary); return; }
         const auto model = voice::findModel();
-        if (! model.isDirectory()) { setState (State::noModel); return; }
+        if (! model.isDirectory()) { problem = tr ("Türkçe ses modeli bulunamadı"); setState (State::noModel); return; }
 
         devices = std::make_unique<juce::AudioDeviceManager>();
        #if JUCE_WINDOWS
@@ -372,7 +380,10 @@ private:
     bool loadLibrary()
     {
         const auto f = voice::findLibrary();
-        return f.existsAsFile() && vosk.load (f);
+        if (! f.existsAsFile()) { problem = tr ("libvosk dosyası bulunamadı"); return false; }
+        if (! vosk.load (f)) { problem = tr ("libvosk yüklenemedi") + crash::u8 (" (") + f.getFullPathName() + ")"; return false; }
+        problem.clear();
+        return true;
     }
 
     void setState (State s)
@@ -428,7 +439,7 @@ private:
         crash::setThreadRole ("sesli komut");
         vosk.logLevel (-1);
         void* model = vosk.modelNew (modelDir.getFullPathName().toRawUTF8());
-        if (model == nullptr) { problem = tr ("model açılamadı"); setState (State::noModel); return; }
+        if (model == nullptr) { problem = tr ("model açılamadı") + crash::u8 (" (") + modelDir.getFullPathName() + ")"; setState (State::noModel); return; }
         void* rec = vosk.recNewGrm (model, 16000.0f, voice::grammar (wakeWord).toRawUTF8());
         if (rec == nullptr) { vosk.modelFree (model); setState (State::noModel); return; }
         setState (State::listening);

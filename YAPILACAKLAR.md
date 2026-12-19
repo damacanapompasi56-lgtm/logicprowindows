@@ -135,13 +135,76 @@ Yarım kalan bölümde hangi maddede kalındığı "Durum notu"na yazılır. Dev
   - Key tam doğru: eski %54,0 → yeni %84,0; MIREX puanı eski %64,3 → yeni %87,6; tuning tahmini ortalama hata 0,5 sent. ECE eski %18,7 → yeni %10,1 (yeni orta bölgede biraz temkinli). Kalan hatalar: i-VI-III-VII'de relative majör/minör (doğası gereği belirsiz), ii-V-I'de dominant.
   - `--selftest` analysis: 128, 95,5 (swing), 174, 140,25, 120, 88, 160 doğru; 72 rock → 144 (oktav, toleranslı); C maj −30 sent, F maj +30, A# maj, D# min −30, G# min +30 doğru (tuning ±1 sent). 3 dk şarkı ≈2,7 sn.
   - Dürüst not: kalibrasyon sentetik malzemede; gerçek kayıtlarda doğruluk daha düşük olur, bu yüzden üst sınır %95. Gerçek şarkılarla yeniden ölçülüp tablo güncellenmeli.
-- [x] Melodyne (src/Melodyne.h): region seçiliyken Ctrl+M ya da sağ tık > Audio > "Melodyne ile düzenle" (Ayarlar > Klavye Kısayolları'nda değiştirilebilir). Plug-in listesindeki Melodyne (VST3 öncelikli) program içinde açılır (ARA korumalı alt süreçten çalışamaz).
-  - ARA 2: JUCE'un ARA host desteği (ARAHostDocumentController, ARAHostModel) + Celemony ARA SDK 2.2.0. Region'ın sesi bellekten ARA audio source olarak verilir (audio modification + playback region, region'ın zaman çizelgesindeki yerinde; proje temposu ve 4/4 içerik olarak), playback renderer + editor renderer + editor view rolleri bağlanır. Melodyne sesi kendisi okur/analiz eder; pencerede analiz ilerlemesi görünür. Melodyne'in kendi oynat/durdur düğmeleri önizlemeyi başlatır/durdurur.
-  - Yedek (Transfer): build'de ARA yoksa ya da plug-in ARA fabrikası vermiyorsa. Melodyne'de "Transfer"e basılır, "Aktar" region'ı gerçek zamanlı ve host konumuyla (playhead) Melodyne'e çalar.
-  - İkisinde de "Dinle" Melodyne'in çıktısını region aralığında render edip çalar, "Uygula" yeni bir WAV'a yazıp region'ın sesini onunla değiştirir (Geri al ile döner; Convert to New Sample File gibi: gain/fade/loop ayarları kalır). Melodyne durumu projeye kaydedilmez (düzenleme sese basılır).
-  - Build: CMakeLists ARA_SDK/ bulunursa JUCE_PLUGINHOST_ARA=1 açar; build.yml ARA SDK'yı klonlar (başarısızsa uyarı, Transfer'li derleme sürer). `--selftest` çıktısında "melodyne" satırı hangisinin derlendiğini söyler.
-  - Doğrulanan: ARA yolu uçtan uca JUCE'un ARAPluginDemo VST3'üyle (Linux) denendi: belge bağlandı, eklenti sesi host'tan okudu, region 3. saniyeye konunca render örnek örnek aynı geldi (hata 0), Transfer geçişi 2,00 sn'lik region'da 2,01 sn sürdü (gerçek zamanlı). Melodyne.h ARA açık/kapalı -Wall -Wextra -Wshadow temiz.
-  - Doğrulanamayan: gerçek Melodyne (Windows'ta kurulu değil, lisans gerekir) — ARA'da analiz bitmeden "Uygula" sessizlik verebilir (pencere analiz %'sini gösterir), Transfer'de Melodyne'in hızlı render'da (non-realtime) çıkışı; Windows derlemesi (GitHub Actions'ta).
+- [ ] Melodyne ARA 2 entegrasyonu — ayrıntılı uygulama planı ve riskler (kod henüz yazılmayacak; mevcut eskelet src/Melodyne.h, src/RegionOps.h, src/Shortcuts.h, CMakeLists.txt, .github/workflows/build.yml)
+
+  ## Araştırma özeti (okunacak, uygulama başlangıcı için)
+  - **ARA SDK**: Celemony ARA SDK 2.2.0 (Apache 2.0), `github.com/Celemony/ARA_SDK`, branch `releases/2.2.0`. İçinde `ARA_API/` (C arayüzü) ve `ARA_Library/` (host dispatch/statik lib) yoksa derleme devam eder ama Melodyne Transfer modunda açılır.
+  - **JUCE host desteği (JUCE 8.0.11)**: `JUCE_PLUGINHOST_ARA=1` tanımı; `juce::ARAHostDocumentController::create(factory, appName, access, archive, content, updates, playback)` bir ARA belgesi oluşturur. `juce::ARAHostModel` C++ sarmalayıcı sunar: `MusicalContext`, `RegionSequence`, `AudioSource`, `AudioModification`, `PlaybackRegion`, `EditorRendererInterface`, `PlaybackRendererInterface`. `ARAEditGuard` düzenlemeyi korur.
+  - **Fabrika**: `juce::createARAFactoryAsync(*plugin, cb)` → `juce::ARAFactoryWrapper`; yalnız `hasARAExtension == true` plug-inler (VST3 öncelikli) ARA fabrikası verir.
+  - **Sınır**: ARA korumalı alt süreçten (sandbox) çalışamaz → Melodyne ana işlemde (in-process) açılır.
+
+  ## Zaten var olan eskelet (kodda mevcut, bu planla resmen belgelenecek)
+  - `src/Melodyne.h`: `AraDoc` (belge denetleyicisi + model), `Session` (ARA vs Transfer seçimi), `Panel` (aktar/dinle/durdur/uygula/kapat), `Window`; `Bridge` (transport, progress, analysed, position).
+  - `src/RegionOps.h`: `melodyneEdit()` (tek ses region'ı, Ctrl+M / sağ tık > Audio > "Melodyne ile düzenle"), `melodyneApply()` (çıkışı yeni dosyaya yazar, region'ın sesini değiştirir, tek Undo), `closeMelodyne()`.
+  - `src/Shortcuts.h`: `cmdMelodyne` = Ctrl+M; `src/Timeline.h` region menüsünde "Melodyne ile düzenle" (`cmdMelodyne`, tek seçili ses region'ı).
+  - `CMakeLists.txt`: `ARA_SDK_DIR` varsa `APP_ARA=ON`, `JUCE_GLOBAL_ARA_SDK_PATH` + `JUCE_PLUGINHOST_ARA=1`.
+  - `.github/workflows/build.yml`: ARA SDK'yı `releases/2.2.0` olarak klonlar, `-DARA_SDK_DIR=$pwd/ARA_SDK` ile derler; klonlama başarısızsa uyarı + Transfer modlu derleme.
+
+  ## Adım adım uygulama planı (kod yazılmadan)
+  **Adım 1 — CMake / kütüphane altyapısı**
+  - `ARA_SDK/` depoda tutulmaz; yerelde `git clone --recursive --branch releases/2.2.0 https://github.com/Celemony/ARA_SDK.git ARA_SDK` ile indirilir (build.yml zaten klonlar).
+  - `CMakeLists.txt`'teki `ARA_SDK_DIR` kontrolü (`ARA_API/ARAInterface.h` + `ARA_Library` varlığı) ve `JUCE_PLUGINHOST_ARA=1` tanımları zaten var; `ARA_SDK/ARA_API` ve `ARA_SDK/ARA_Library` include yoluna eklenir.
+  - Bağlantı: JUCE'nın ARA kodu başlık tabanlıdır; `ARA_Library` statik link gerekirse `target_link_libraries` eklenir (derleme denendiğinde karar).
+
+  **Adım 2 — ARA DocumentController (host tarafı)**
+  - `AraDoc::create` içinde `juce::ARAHostDocumentController::create(std::move(factory), "Masallah Studio", std::make_unique<Access>(), std::make_unique<Archive>(), std::make_unique<Content>(*doc), std::make_unique<Updates>(bridge), std::make_unique<Playback>(bridge))`.
+  - `bindDocumentToPluginInstance(plugin, roles, roles)` ile `roles = kARAPlaybackRendererRole | kARAEditorRendererRole | kARAEditorViewRole`.
+  - `ARAEditGuard guard(dc)` içinde `Model` oluşturulur; `source.enableAudioSourceSamplesAccess(true)` ile Melodyne'in okuma/analizi başlar.
+  - `playback->add(region)` / `editor->add(region)` ile rollere kaydolma.
+  - Yaşam döngüsü: pencere açıkken belge tutulur, kapatıldığında önce `model`, sonra `controller` silinir (plug-in örneği session tarafından sonra silinir).
+
+  **Adım 3 — Audio source / modification / playback region eşlemesi (tek region = tek AraDoc)**
+  - `MusicalContext`: "Song", proje temposu, 4/4, sıralama 0.
+  - `RegionSequence`: context'e bağlı, region adı.
+  - `AudioSource`: region'ın kendi sesi (`renderClips({dry(c)}, 0, total, rate)` — gain/fade/loop yok, işleme var), `sampleCount`, `sampleRate = c.src->rate`, `channelCount`, `persistentID = region UUID`.
+  - `AudioAccessControllerInterface` (`Access`): bellekteki `AudioBuffer`'dan `readAudioSamples` (64-bit ve 32-bit), reader'lar mutex ile yönetilir; buffer değişmez.
+  - `AudioModification`: source'u sarmalar, aynı persistentID.
+  - `PlaybackRegion`: `startInPlaybackTime = region.start`, `durationInPlaybackTime = length`, `startInModificationTime = 0`, `transformationFlags = kARAPlaybackTransformationNoChanges`, `musicalContextRef` + `regionSequenceRef`.
+  - `Content`: tempo girişi (0 sn + bir bar sonra) + bar imzası (4/4) → Melodyne grid'i proje ile aynı.
+  - `Updates`: `notifyAudioSourceAnalysisProgress` → `Bridge::progress` / `analysed` (pencerede gösterilir).
+  - `Playback`: Melodyne oynat/durdur/durum → `Bridge::transport` → panel üzerinden önizleme renderi.
+  **Adım 4 — UI akışı (Studio One benzeri)**
+  - Tek ses region'ı seçiliyken Ctrl+M (veya sağ tık > Audio > "Melodyne ile düzenle").
+  - Melodyne VST3'si bulunur (`melodyne::find`, VST3 öncelikli, `hasARAExtension`).
+  - Plug-in ana işlemde oluşturulur (`createPlugin(..., false)`; korumalı değil çünkü ARA işlem sınırı geçemez).
+  - Region'ın干音 sesi (`dry(c)`) bir `AudioBuffer<float>` olarak hazırlanır.
+  - `Session::begin` → `createARAFactoryAsync`; fabrikası varsa `AraDoc::create` (ARA modu), yoksa Transfer modu.
+  - ARA modunda: belge bağlanır, Melodyne sesi kendisi okur ve bir kez analiz eder; pencerede analiz %'si görünür ("ARA: Melodyne analiz ediyor…"). Transfer'da: "Aktar" ile gerçek zamanlı oynatma.
+  - Melodyne'in kendi oynat/durdur düğmesi önizlemeyi başlatır/durdurur (`PlaybackControllerInterface`).
+  - "Dinle": Melodyne çıktısını region aralığında render edip çalar. "Uygula": yeni WAV yazıp region'ın sesini değiştirir (tek undo, gain/fade/loop kalır). Melodyne durumu projeye kaydedilmez; düzenleme sese basılır (Bounce in Place / Convert to New Sample File mantığı).
+  - "Kapat": pencere ve belge silinir.
+
+  **Adım 5 — Doğrulama / selftest**
+  - `--selftest` çıktısında "melodyne" satırı, ARA mı Transfer modunda derlendiğini söyler.
+  - JUCE ARAPluginDemo VST3 ile uçtan uca test (Linux): belge bağlandı, eklenti sesi host'tan okudu, region 3. sn'ye konunca render örnek örnek aynı (hata 0), Transfer 2.00 sn'lik region'da 2.01 sn sürdü.
+  - İsteğe bağlı `--selftest` "melodyne" adımı: tek region açılır, ARA belge oluşturulur, kaynak okunur, pencere kapanır.
+
+  ## Riskler
+  1. **ARA SDK yok / plug-in ARA fabrikası vermiyor** → Melodyne Transfer modunda açılır (gerçek zamanlı "Aktar" gerekir); zaten yedek olarak var.
+  2. **Gerçek Melodyne lisansı yok (Windows geliştirme makinesi)** → ARA modu sadece JUCE demo plug-in'iyle test edilebilir; gerçek analiz/uygulama akışı Windows'ta elle denenmeli.
+  3. **ARA işlem sınırı** → Korumalı mod (sandbox) içinde çalışan plug-in ARA kullanamaz; Melodyne ana işlemde çalışır, plug-in çökmesi uygulamayı etkileyebilir (`crash::guarded` ile kapsanıyor).
+  4. **Analiz bitmeden "Uygula"** → sessizlik dönebilir; pencede analiz %'si gösterilir (şu an "Uygula" her zaman etkin).
+  5. **Thread güvenliği** → `AudioAccessControllerInterface` okumaları farklı iş parçacıkından gelebilir; `Access` mutex ile korunuyor, `AudioBuffer` değişmez.
+  6. **JUCE sürüm bağımlılığı** → `ARAHostModel` API'si JUCE 8.0.11'e özeldir; JUCE yükseltildiğinde ARA kısmı yeniden denenmeli.
+  7. **Windows/MSVC derleme henüz doğrulanmadı** → Linux derlendi; GitHub Actions'taki ilk Windows derlemesinde ARA uyarısı/hatası çıkabilir.
+
+  ## Kabul kriterleri (plan biterken)
+  - [ ] CMake: ARA_SDK bulunursa `JUCE_PLUGINHOST_ARA=1`, bulunmazsa uyarı + Transfer modu.
+  - [ ] Tek ses region'ı seçiliyken Ctrl+M / region menüsü > "Melodyne ile düzenle" pencereyi açar.
+  - [ ] ARA modunda: kaynak bellekten verilir, Melodyne otomatik analiz eder, analiz %'si görünür.
+  - [ ] "Dinle" region aralığında önizleme çalar; "Uygula" yeni dosyaya yazar ve region'ın sesini değiştirir (tek Undo).
+  - [ ] ARA yoksa Transfer moduna düşer; "Aktar" gerçek zamanlı ve playhead konumuyla çalar.
+  - [ ] Melodyne durumu projeye kaydedilmez; düzenleme sese basılır.
 
 ---
 ## Önceki tur (MixDesk, 2026-12-14, hepsi bitti)

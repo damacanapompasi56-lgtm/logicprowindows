@@ -7,6 +7,7 @@
 #include "Clips.h"
 #include "Midi.h"
 #include "Sandbox.h"
+#include "Melodyne.h"
 
 struct Insert : juce::AudioProcessorParameter::Listener
 {
@@ -539,6 +540,11 @@ public:
     std::map<int, std::shared_ptr<EventRuntime>> fxRuns; // by region id; kept after a delete, so undo gets it back
     std::vector<std::unique_ptr<Insert>> fxDead;        // plug-ins that were taken out, for the same reason
 
+    // Melodyne ARA sessions kept alive for real-time playback; by region id
+    std::map<int, std::shared_ptr<melodyne::Session>> melodyneSessions;
+    // Melodyne plug-in states saved with the project; by region id
+    std::map<int, juce::MemoryBlock> melodyneSavedStates;
+
     // the live chains of a region, built from its setup (message thread); nullptr without a plug-in format
     std::shared_ptr<EventRuntime> buildRun (int id, std::shared_ptr<const EventSetup> setup)
     {
@@ -702,6 +708,49 @@ public:
         return any;
     }
 
+    // keep a Melodyne session alive for real-time playback; called from the message thread when the region is opened in Melodyne
+    void registerMelodyne (int clipId, std::shared_ptr<melodyne::Session> session)
+    {
+        const juce::ScopedLock sl (lock);
+        melodyneSessions[clipId] = std::move (session);
+    }
+
+    // stop using a Melodyne session for playback; the session is destroyed when the last shared_ptr goes away
+    void unregisterMelodyne (int clipId)
+    {
+        const juce::ScopedLock sl (lock);
+        melodyneSessions.erase (clipId);
+        melodyneSavedStates.erase (clipId);
+    }
+
+    // save the Melodyne plug-in state (ARA edits) so it persists with the project; called from the message thread
+    void saveMelodyneState (int clipId)
+    {
+        auto it = melodyneSessions.find (clipId);
+        if (it == melodyneSessions.end() || ! it->second->isReady()) return;
+        const juce::ScopedLock sl (lock);
+        melodyneSavedStates[clipId] = it->second->getState();
+    }
+
+    // restore a previously saved Melodyne state into a session; called from the message thread
+    void restoreMelodyneState (int clipId, std::shared_ptr<melodyne::Session> session)
+    {
+        const juce::ScopedLock sl (lock);
+        auto stateIt = melodyneSavedStates.find (clipId);
+        if (stateIt != melodyneSavedStates.end() && stateIt->second.getSize() > 0)
+            session->setState (stateIt->second);
+    }
+
+    // persist the Melodyne plug-in state on the clip object so it is saved with the project; called from the message thread
+    void setClipMelodyneState (int clipId, const juce::MemoryBlock& state)
+    {
+        const juce::ScopedLock sl (lock);
+        for (auto& c : tracks)
+            for (auto& clip : c->clips)
+                if (clip.id == clipId) { clip.melodyneState = state; break; }
+        melodyneSavedStates[clipId] = state;
+    }
+
     // --- automation ---
 
     AutoLane* findLane (Channel& c, const LaneKey& k) // lock held by the caller
@@ -833,20 +882,30 @@ public:
             else crash::abandon (insert->plugin);
             return nullptr;
         }
-        if (channelsFor (*insert->plugin) > maxPluginChannels)
+        // kanal sayısı, parametre izleme ve sandbox bağlantısı eklenti kodu çalıştırıyor: bir çökme yalnız bu slotu kaybetmeli
+        bool postOk = false;
+        crash::guarded (tr ("Plug-in kanallar\u0131 ve izleme denetleniyor: ") + name, [&]
         {
-            error = juce::String::fromUTF8 ("Plug-in'in kanal sayısı çok fazla (en çok 32)");
-            crash::step (error + ": " + name);
+            if (channelsFor (*insert->plugin) > maxPluginChannels)
+            {
+                error = juce::String::fromUTF8 ("Plug-in'in kanal sayısı çok fazla (en çok 32)");
+                return;
+            }
+            if (insert->sandbox != nullptr && insert->sandbox->failed())
+            {
+                error = juce::String::fromUTF8 ("Plug-in yanıt vermiyor");
+                return;
+            }
+            insert->watch(); // getParameters() + addListener: eklenti kodu, koruma dışında kalmıştı
+            if (insert->sandbox != nullptr) insert->sandbox->attach();
+            postOk = true;
+        }, &error);
+        if (! postOk)
+        {
+            if (insert->sandbox != nullptr) insert->plugin.reset();
+            else crash::abandon (insert->plugin);
             return nullptr;
         }
-        if (insert->sandbox != nullptr && insert->sandbox->failed())
-        {
-            error = juce::String::fromUTF8 ("Plug-in yanıt vermiyor");
-            crash::step (error + ": " + name);
-            return nullptr;
-        }
-        insert->watch();
-        if (insert->sandbox != nullptr) insert->sandbox->attach();
         crash::step (tr ("Plug-in hazır: ") + name);
         return insert;
     }
@@ -873,12 +932,26 @@ public:
                 juce::String error;
                 auto held = std::make_shared<std::unique_ptr<juce::AudioPluginInstance>> (sandbox::Plugin::create (d, rate, block, error));
                 // everything after this (prepare, state, listeners, the graph) happens on the message thread
-                const bool posted = juce::MessageManager::callAsync ([this, life, done, held, error]
+                const bool posted = juce::MessageManager::callAsync ([this, life, done, held, error, name = d.name]
                 {
-                    if (life.expired()) return; // the app is closing: `held` takes the process down with it
-                    juce::String e (error);
-                    auto made = wrapInsert (std::move (*held), e);
-                    done (std::move (made), e);
+                    try
+                    {
+                        if (life.expired()) return; // the app is closing: `held` takes the process down with it
+                        juce::String e (error);
+                        auto made = wrapInsert (std::move (*held), e);
+                        crash::step (tr ("Plug-in hazır (sandbox): ") + name + (made != nullptr ? " (ok)" : " (hata: " + e + ")"));
+                        done (std::move (made), e);
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        crash::step (crash::u8 ("Plug-in hazırlama (sandbox) hatası: ") + name + " -> " + juce::String::fromUTF8 (ex.what()));
+                        done (nullptr, juce::String::fromUTF8 (ex.what()));
+                    }
+                    catch (...)
+                    {
+                        crash::step (crash::u8 ("Plug-in hazırlama (sandbox) bilinmeyen bir hatayla karşılaştı: ") + name);
+                        done (nullptr, juce::String::fromUTF8 ("bilinmeyen hata"));
+                    }
                 });
                 if (! posted) crash::step (crash::u8 ("Plug-in yüklendi ama program kapanıyor: ") + d.name);
             });
@@ -891,12 +964,26 @@ public:
         }
 
         // in this process: on the message thread (VST3 requires it), after the current event, inside a crash guard
-        juce::MessageManager::callAsync ([this, life, d, done, fmt = &format]
+        juce::MessageManager::callAsync ([this, life, d, done, fmt = &format, name = d.name]
         {
-            if (life.expired()) return; // the engine is gone (the app is closing)
-            juce::String error;
-            auto made = wrapInsert (createPlugin (*fmt, d, error, false), error);
-            done (std::move (made), error);
+            try
+            {
+                if (life.expired()) return; // the engine is gone (the app is closing)
+                juce::String error;
+                auto made = wrapInsert (createPlugin (*fmt, d, error, false), error);
+                crash::step (tr ("Plug-in hazır (program icinde): ") + name + (made != nullptr ? " (ok)" : " (hata: " + error + ")"));
+                done (std::move (made), error);
+            }
+            catch (const std::exception& ex)
+            {
+                crash::step (crash::u8 ("Plug-in hazırlama (program icinde) hatası: ") + name + " -> " + juce::String::fromUTF8 (ex.what()));
+                done (nullptr, juce::String::fromUTF8 (ex.what()));
+            }
+            catch (...)
+            {
+                crash::step (crash::u8 ("Plug-in hazırlama (program icinde) bilinmeyen bir hatayla karşılaştı: ") + name);
+                done (nullptr, juce::String::fromUTF8 ("bilinmeyen hata"));
+            }
         });
     }
 
@@ -1093,6 +1180,8 @@ public:
             tracks.clear();
             buses.clear();
             order.clear();
+            melodyneSessions.clear();
+            melodyneSavedStates.clear();
             std::swap (master.inserts, deadInserts);
             master.inserts.reserve (64);
             master.gain = 1.0f;
@@ -1739,6 +1828,23 @@ private:
 
         r.buf.clear();
         mixClip (clip, r.buf.getArrayOfWritePointers(), n, s0 + lat, sampleRate);
+
+        // Melodyne ARA: the region's dry audio goes through Melodyne in real time,
+        // so edits (pitch, timing, vibrato…) are heard immediately during playback.
+        // no separate "aktar" or "uygula" step is needed.
+        std::shared_ptr<melodyne::Session> melSession;
+        {
+            const juce::ScopedLock sl (lock);
+            auto it = melodyneSessions.find (clip.id);
+            if (it != melodyneSessions.end()) melSession = it->second;
+        }
+        if (melSession != nullptr && melSession->isActiveForPlayback())
+        {
+            melSession->setPlayheadPosition (s0 + lat);
+            juce::MidiBuffer emptyMidi;
+            melSession->processBlock (r.buf, emptyMidi);
+        }
+
         processChain (r.slots, r.buf, n, off || bypassAll);
         for (int ch = 0; ch < 2; ++ch) temp.addFrom (ch, 0, r.buf, ch, 0, n);
         eventDone (r, r.buf, s0, n, endS);

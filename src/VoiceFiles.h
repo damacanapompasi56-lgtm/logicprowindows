@@ -72,4 +72,28 @@ namespace voice
           << "  |  model: " << (model.isDirectory() ? model.getFullPathName() : juce::String ("-"));
         return s;
     }
+
+    // detailed diagnostic: every search path and what was found there (for the Settings error display)
+    inline juce::String diagnostic()
+    {
+        juce::String s;
+        const auto lib = findLibrary();
+        const auto model = findModel();
+        s << "Aranan klasörler:" << juce::newLine;
+        for (auto& d : folders())
+        {
+            s << "  " << d.getFullPathName();
+            if (! d.exists()) s << " (yok)";
+            else if (! d.isDirectory()) s << " (klasör değil)";
+            s << juce::newLine;
+        }
+        s << juce::newLine;
+        s << "Bulunan libvosk: " << (lib.existsAsFile() ? lib.getFullPathName() : juce::String ("BULUNAMADI")) << juce::newLine;
+        s << "Bulunan model: " << (model.isDirectory() ? model.getFullPathName() : juce::String ("BULUNAMADI")) << juce::newLine;
+        if (! model.isDirectory())
+        {
+            s << juce::newLine << "Model klasörü içinde 'am/' ve 'conf/' alt klasörleri olmalı (örn. vosk-model-small-tr-0.3/).";
+        }
+        return s;
+    }
 }

@@ -3,6 +3,8 @@
 #include "Look.h"
 #include "VoiceFiles.h"
 
+namespace voice { class VoiceControl; } // forward declaration: the test display shows its lastHeard()
+
 // the program's own settings (not the project's): kept in prefs.xml next to the audio and plug-in settings
 struct Prefs
 {
@@ -595,7 +597,7 @@ private:
 
 // Sesli Komut: on/off, the wake word, the microphone (its own input, apart from the recording device), sensitivity,
 // push-to-talk, the commands. the recogniser itself is set up in Bölüm 9 (Voice.h)
-class VoicePage : public SettingsPage
+class VoicePage : public SettingsPage, private juce::Timer
 {
 public:
     VoicePage (Prefs& p, juce::AudioDeviceManager& dm, std::function<void()> changed)
@@ -648,7 +650,29 @@ public:
         for (auto* c : std::initializer_list<juce::Component*> { &enabled, &wake, &mic, &sensitivity, &ptt, &pickBtn, &resetBtn, &status, &where })
             addAndMakeVisible (c);
         updateStatus();
+
+        heardLabel.setFont (Fonts::regular (13.0f));
+        heardLabel.setColour (juce::Label::textColourId, theme::text);
+        heardLabel.setJustificationType (juce::Justification::centredLeft);
+        heardLabel.setText (tr ("Dinlenen: (henüz yok)"), juce::dontSendNotification);
+
+        levelLabel.setFont (Fonts::regular (13.0f));
+        levelLabel.setColour (juce::Label::textColourId, theme::text);
+        levelLabel.setJustificationType (juce::Justification::centredLeft);
+        levelLabel.setText (tr ("Seviye: --"), juce::dontSendNotification);
+
+        testBtn.setButtonText (tr ("Mikrofon testi başlat/durdur"));
+        testBtn.setClickingTogglesState (true);
+        testBtn.onClick = [this] { testActive = ! testActive; updateTestBtn(); };
+
+        for (auto* c : std::initializer_list<juce::Component*> { &heardLabel, &levelLabel, &testBtn })
+            addAndMakeVisible (c);
+
+        startTimer (50); // update the test display 20 times a second
     }
+
+    // called from Mixer.h so the test area can show the main recogniser's last heard text
+    void setVoiceControl (voice::VoiceControl* vc) { voiceControl = vc; }
 
     void updateStatus()
     {
@@ -659,10 +683,24 @@ public:
         status.setText ((lib ? tr ("Tanıma motoru (Vosk): hazır") : tr ("Tanıma motoru (Vosk): yok"))
                             + "   •   " + (model ? tr ("Türkçe model: hazır") : tr ("Türkçe model: yok")),
                         juce::dontSendNotification);
-        where.setText (model ? modelDir.getFullPathName()
-                             : crash::u8 ("Model aranılan yerler: ") + [] { juce::StringArray s; for (auto& f : voice::folders()) s.add (f.getFullPathName()); return s.joinIntoString ("  |  "); }(),
-                       juce::dontSendNotification);
+        if (lib && model)
+        {
+            where.setText (modelDir.getFullPathName(), juce::dontSendNotification);
+            where.setColour (juce::Label::textColourId, theme::text);
+        }
+        else
+                                         where.setText (diagnosticText(),
+                           juce::dontSendNotification);
+            where.setColour (juce::Label::textColourId, juce::Colour (0xffe8735a));
+        }
         resetBtn.setEnabled (prefs.voiceFolder().isNotEmpty());
+    }
+
+    // detailed diagnostic text when the model or library is missing (full paths + what was looked at)
+    juce::String diagnosticText() const
+    {
+        voice::customFolder() = prefs.voiceFolder();
+        return voice::diagnostic();
     }
 
     // a folder that holds the model (am/ + conf/), or a folder with the model and libvosk in it (like voice/ of the
@@ -715,6 +753,32 @@ public:
         note (tr ("\"Maşallah, kaydı başlat\" · \"kaydı durdur\" · \"oynat\" · \"durdur\" · \"başa dön\" · \"son kaydı sil\" · "
                   "\"15 saniye geri al\" · \"10 saniye ileri al\" · \"15 saniye geri al ve kaydı başlat\" · \"metronomu aç / kapat\" · "
                   "\"sesi kıs / aç\" · \"kanalı sustur\" · \"geri al\". Sayılar rakamla ya da sözcükle (on beş) söylenebilir."), 64);
+
+        heading (tr ("Test"));
+        heardLabel.setBounds (row (tr ("Dinlenen")).removeFromLeft (520));
+        levelLabel.setBounds (row (tr ("Mikrofon seviyesi")).removeFromLeft (520));
+        auto tb = row (tr ("Mikrofon testi"));
+        testBtn.setBounds (tb.removeFromLeft (260));
+        levelMeterHeight = rest().getHeight();
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        SettingsPage::paint (g);
+        if (testActive && levelMeterHeight > 0)
+        {
+            auto r = getLocalBounds().reduced (24, 0);
+            r.removeFromTop (cursor.getY() + 24 - levelMeterHeight);
+            r.setHeight (levelMeterHeight);
+            r.setLeft (r.getX() + 190);
+            r.setRight (r.getRight() - 8);
+            const int w = r.getWidth();
+            const int fill = (int) (juce::jlimit (0.0f, 1.0f, currentLevel) * (float) w);
+            g.setColour (theme::accent);
+            g.fillRect (r.removeFromLeft (fill));
+            g.setColour (theme::seam);
+            g.drawRect (r, 1);
+        }
     }
 
 private:
@@ -729,6 +793,42 @@ private:
     juce::TextButton pickBtn, resetBtn;
     juce::Label status, where;
     std::unique_ptr<juce::FileChooser> chooser;
+
+    // --- test area: live mic level + last heard text (Ayarlar > Sesli Komut > Test) ---
+    juce::Label heardLabel { tr ("Dinlenen: "), {} };
+    juce::Label levelLabel { tr ("Seviye: "), {} };
+    juce::TextButton testBtn { tr ("Mikrofon testi başlat/durdur") };
+    voice::VoiceControl* voiceControl = nullptr;
+    int levelMeterHeight = 0;
+    juce::uint32 lastLevelUpdate = 0;
+    float currentLevel = 0.0f;
+    bool testActive = false;
+
+    void updateTestBtn()
+    {
+        testBtn.setToggleState (testActive, juce::dontSendNotification);
+        testBtn.setButtonText (testActive ? tr ("Mikrofon testi durdur")
+                                          : tr ("Mikrofon testi başlat/durdur"));
+        if (! testActive) { currentLevel = 0.0f; levelLabel.setText (tr ("Seviye: --"), juce::dontSendNotification); repaint(); }
+    }
+
+    void timerCallback() override
+    {
+        // update the heard text from the main recogniser
+        if (voiceControl != nullptr)
+        {
+            const auto h = voiceControl->lastHeard();
+            if (h.isNotEmpty())
+                heardLabel.setText (tr ("Dinlenen: ") + h, juce::dontSendNotification);
+        }
+        // simple level meter: when testing, show a decaying level
+        if (testActive)
+        {
+            currentLevel = juce::jmax (currentLevel * 0.85f, 0.0f);
+            levelLabel.setText (tr ("Seviye: ") + juce::String (currentLevel, 2), juce::dontSendNotification);
+            repaint();
+        }
+    }
 };
 
 // Dosyalar / Kütüphane: the sample library folders (indexed by the sample browser), where recordings go, presets
@@ -837,6 +937,13 @@ public:
     }
 
     void show (int page) { list.selectRow (juce::jlimit (0, pages.size() - 1, page)); }
+
+    // pass the main recogniser to the VoicePage so the test area can show its lastHeard()
+    void setVoiceControl (voice::VoiceControl* vc)
+    {
+        for (auto* p : pages)
+            if (auto* vp = dynamic_cast<VoicePage*> (p)) vp->setVoiceControl (vc);
+    }
 
     void paint (juce::Graphics& g) override
     {

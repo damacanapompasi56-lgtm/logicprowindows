@@ -439,9 +439,6 @@ public:
         }
     }
 
-    // the mixer finished a resize: every strip draws its real background at once (no extra pause)
-    static void sizesSettled() { resizeSettle().last = 0; }
-
     bool isInterestedInFileDrag (const juce::StringArray& files) override
     {
         return track && juce::File (files[0]).hasFileExtension ("wav;mp3;flac");
@@ -476,19 +473,17 @@ public:
     }
 
     // Logic-style strip. everything that does not move (background, frames, scale, meter wells, icon) is drawn once into
-    // an image and reused; per frame only the EQ curve, the peak value and the meters are drawn on top
+    // an image and reused; per frame only the EQ curve, the peak value and the meters are drawn on top. the cache is kept
+    // at the screen's real pixel size (sharp at 125-200 %) and is drawn 1:1 - never stretched: when the strip size
+    // changes the cache is regenerated at the new size before it is painted.
     void paint (juce::Graphics& g) override
     {
         const prof::Scope p ("Strip::paint");
-        // the cache is kept at the screen's real pixel size (sharp at 125-200 %). while the window, the split bar or the
-        // strip width is being dragged the old picture is stretched; the real one is drawn once the size settles
         const float pixelScale = g.getInternalContext().getPhysicalPixelScaleFactor();
         const bool sizeChanged = bgSize != getLocalBounds().getBottomRight() || ! juce::approximatelyEqual (bgScale, pixelScale);
-        if (bgCache.isNull() || bgColour != channel.colour || (sizeChanged && ! resizeSettle().busy()))
+        if (bgCache.isNull() || bgColour != channel.colour || sizeChanged)
             renderBackground (pixelScale);
-        else if (sizeChanged)
-            resizeSettle().later (this);
-        g.setImageResamplingQuality (sizeChanged ? juce::Graphics::lowResamplingQuality : juce::Graphics::mediumResamplingQuality);
+        g.setImageResamplingQuality (juce::Graphics::mediumResamplingQuality);
         g.drawImage (bgCache, getLocalBounds().toFloat(), juce::RectanglePlacement::stretchToFit);
 
         // most repaints are a meter: the EQ curve and the peak value are drawn only when their area is in the clip, and
@@ -616,7 +611,6 @@ public:
         segmentDb.clear(); // the level of every meter segment, worked out once per layout instead of every frame
         for (int yy = bottom - 2; yy >= top && bottom > top; yy -= 3)
             segmentDb.push_back ((float) fader.proportionOfLengthToValue ((float) (bottom - yy - 1) / (float) (bottom - top)));
-        resizeSettle().touch(); // the background is redrawn once the size stops changing (see paint)
     }
 
 private:
@@ -910,31 +904,6 @@ private:
     juce::Point<int> bgSize;
     float bgScale = 1.0f;
 
-    // shared by all strips: notes when sizes last changed; 150 ms after the last change every waiting strip repaints once
-    struct ResizeSettle // no Timer member: it lives until static destruction, after JUCE has shut down
-    {
-        bool busy() const { return juce::Time::getMillisecondCounter() - last < 150; }
-        void touch() { last = juce::Time::getMillisecondCounter(); schedule(); }
-        void later (juce::Component* c) { waiting.addIfNotAlreadyThere (c); schedule(); }
-        void schedule()
-        {
-            if (pending) return;
-            pending = true;
-            juce::Timer::callAfterDelay (170, []
-            {
-                auto& s = resizeSettle();
-                s.pending = false;
-                if (s.busy()) { s.schedule(); return; }
-                const auto list = std::move (s.waiting);
-                s.waiting.clear();
-                for (auto& c : list) if (c != nullptr) c->repaint();
-            });
-        }
-        juce::uint32 last = 0;
-        bool pending = false;
-        juce::Array<juce::Component::SafePointer<juce::Component>> waiting;
-    };
-    static ResizeSettle& resizeSettle() { static ResizeSettle s; return s; }
     static constexpr int meterW = 11;
     int shownPeak = 0;
     juce::int64 shownEq = -1;
@@ -1088,33 +1057,20 @@ public:
                     64, 0, 200, headerH, juce::Justification::centredLeft);
     }
 
-    // while the mixer is being sized (window edge, split bar) nothing inside is laid out or drawn again: a picture of
-    // it, taken once when the drag starts, is stretched to the new size. when the mouse is let go (and the size has
-    // stopped changing) everything is laid out once, at the final size
+    // pencere kenarı veya split bar ile boyutlandırılırken bir anlık görüntü alıp esnemesin:
+    // her seferinde gerçek layout'u canlı hesapla (strip konumları ve boyutları), strip arka planı
+    // yalnızca boyutu değiştiğinde yeniden oluşturulur ve hiçbir yerde ölçeklenmiş bitmap yoktur.
+    // sürüklemede güncelleme en fazla 30 fps'te sınırlıdır.
     void resized() override
     {
-        const auto size = getLocalBounds().getBottomRight();
-        const bool sizing = laidOut != juce::Point<int>() && size != laidOut && isShowing() && ! strips.isEmpty();
-        if (frozenView.isValid() || sizing)
-        {
-            if (frozenView.isNull()) freeze();
-            settle.startTimer (120);
-            repaint();
-            return;
-        }
+        const bool dragging = juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown();
+        const auto now = juce::Time::getMillisecondCounter();
+        if (dragging && now - lastResize < 33) return; // sürüklerken en fazla 30 fps
+        if (dragging) lastResize = now;
         layoutNow();
     }
 
-    void paint (juce::Graphics& g) override
-    {
-        if (frozenView.isValid())
-        {
-            g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);
-            g.drawImage (frozenView, getLocalBounds().toFloat(), juce::RectanglePlacement::stretchToFit);
-            return;
-        }
-        paintPanel (g);
-    }
+    void paint (juce::Graphics& g) override { paintPanel (g); }
 
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
     {
@@ -1131,7 +1087,6 @@ private:
     void layoutNow()
     {
         const prof::Scope p ("MixerPanel::layout");
-        laidOut = getLocalBounds().getBottomRight();
         auto r = getLocalBounds();
         auto head = r.removeFromTop (headerH).reduced (6, 3);
         wider.setBounds (head.removeFromRight (22));
@@ -1149,40 +1104,6 @@ private:
             strips[i]->setBounds (i * w, 0, w, height); // the others run to the right and scroll
     }
 
-    void freeze()
-    {
-        // the picture is of the last real layout (its old size), so it is taken without clipping to the new bounds
-        const float scale = juce::Component::getApproximateScaleFactorForComponent (this);
-        frozenView = createComponentSnapshot (juce::Rectangle<int> (0, 0, juce::jmax (1, laidOut.x), juce::jmax (1, laidOut.y)), false,
-                                              juce::jlimit (1.0f, 3.0f, scale));
-        frozenSince = juce::Time::getMillisecondCounter();
-        for (auto* c : getChildren())
-            if (c->isVisible()) { hidden.add (c); c->setVisible (false); }
-    }
-
-    void unfreeze()
-    {
-        frozenView = {};
-        for (auto& c : hidden) if (c != nullptr) c->setVisible (true);
-        hidden.clear();
-        layoutNow();
-        Strip::sizesSettled(); // the strips draw their real picture now, not after another pause
-        repaint();
-    }
-
-    struct Settle : juce::Timer
-    {
-        explicit Settle (MixerPanel& p) : owner (p) {}
-        void timerCallback() override
-        {
-            // still held (a window edge or the split bar): wait, but never longer than 10 s
-            const bool held = juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown();
-            if (held && juce::Time::getMillisecondCounter() - owner.frozenSince < 10000) return;
-            stopTimer();
-            owner.unfreeze();
-        }
-        MixerPanel& owner;
-    };
 
     // the strips' parent; right-click on the empty part right of the last strip adds a channel
     struct StripArea : juce::Component
@@ -1246,11 +1167,7 @@ private:
     juce::OwnedArray<Strip> strips;
     IconButton narrower { tr ("Daralt"), icons::chevron (false) }, wider { tr ("Genişlet"), icons::chevron (true) };
     int stripWidth = 84;
-    juce::Point<int> laidOut;          // the size the children were last laid out for
-    juce::Image frozenView;            // valid while the mixer is being sized
-    juce::Array<juce::Component::SafePointer<juce::Component>> hidden;
-    juce::uint32 frozenSince = 0;
-    Settle settle { *this };           // last: its timer stops before the rest goes
+    juce::uint32 lastResize = 0;       // sürüklemede layout'ı en fazla 30 fps'te günceller
 };
 
 // the split bar between Tracks and Mixer: drag to size the mixer
@@ -2016,44 +1933,94 @@ private:
         };
         actions.chooseInstrument = [this] (Channel& c, juce::Component& target)
         {
-            juce::Component::SafePointer<Mixer> safe (this);
-            showPluginPicker (library, target, c.instrument != nullptr, true, [safe, ch = &c] (const juce::PluginDescription& d)
+            try
             {
-                if (safe == nullptr || ! safe->engine.owns (ch)) return;
-                crash::step (crash::u8 ("Enstrüman seçildi: ") + d.name + " -> " + ch->name);
-                safe->engine.loadInsertAsync (safe->library.format, d, [safe, ch, name = d.name] (std::unique_ptr<Insert> made, const juce::String& error)
+                juce::Component::SafePointer<Mixer> safe (this);
+                crash::step (crash::u8 ("Enstrüman seçici açılıyor: ") + c.name);
+                showPluginPicker (library, target, c.instrument != nullptr, true, [safe, ch = &c] (const juce::PluginDescription& d)
                 {
-                    if (safe == nullptr || ! safe->engine.owns (ch)) return;
-                    if (made == nullptr)
-                    {
-                        toast (name + tr (" yüklenemedi: ") + error, Toasts::error); // the channel keeps what it had
-                        return;
-                    }
-                    crash::note (tr ("Enstrüman takılıyor: ") + name + tr (" → ") + ch->name);
-                    safe->retire (safe->engine.setInstrument (*ch, std::move (made)));
-                    safe->doc.touch();
-                    safe->refreshViews();
-                    // the window opens after this event, so a slow or failing editor never runs inside the load callback
-                    juce::MessageManager::callAsync ([safe, ch]
+                    try
                     {
                         if (safe == nullptr || ! safe->engine.owns (ch)) return;
-                        auto& i = ch->instrument;
-                        if (i == nullptr || i->plugin == nullptr || i->crashed) return;
-                        if (i->sandbox != nullptr && i->sandbox->failed()) return; // its process is gone: nothing to show
-                        bool editor = false;
-                        if (i->sandbox != nullptr) editor = i->plugin->hasEditor();
-                        else crash::guarded (tr ("Plug-in editörü var mı: ") + i->plugin->getName(), [&] { editor = i->plugin->hasEditor(); });
-                        if (editor) safe->actions.showInstrument (*ch);
-                    });
+                        crash::step (crash::u8 ("Enstrüman seçildi: ") + d.name + " -> " + ch->name);
+                        safe->engine.loadInsertAsync (safe->library.format, d, [safe, ch, name = d.name] (std::unique_ptr<Insert> made, const juce::String& error)
+                        {
+                            try
+                            {
+                                if (safe == nullptr || ! safe->engine.owns (ch)) return;
+                                crash::step (crash::u8 ("Enstrüman yükleme tamamlandı: ") + name + (made != nullptr ? " (ok)" : " (hata: " + error + ")"));
+                                if (made == nullptr)
+                                {
+                                    toast (name + tr (" yüklenemedi: ") + error, Toasts::error); // the channel keeps what it had
+                                    return;
+                                }
+                                crash::note (tr ("Enstrüman takılıyor: ") + name + tr (" → ") + ch->name);
+                                safe->retire (safe->engine.setInstrument (*ch, std::move (made)));
+                                safe->doc.touch();
+                                safe->refreshViews();
+                                // editör kararı ve pencere açma eklenti kodu çalıştırıyor: her adım korumalı ve debug.log'a yazılır
+                                juce::MessageManager::callAsync ([safe, ch]
+                                {
+                                    try
+                                    {
+                                        if (safe == nullptr || ! safe->engine.owns (ch)) return;
+                                        auto& i = ch->instrument;
+                                        if (i == nullptr || i->plugin == nullptr || i->crashed) return;
+                                        crash::step (crash::u8 ("Enstrüman editörü denetleniyor: ") + i->plugin->getName()
+                                                     + (i->sandbox != nullptr ? " [korumali]" : " [program icinde]"));
+                                        if (i->sandbox != nullptr && i->sandbox->failed()) return; // its process is gone: nothing to show
+                                        bool editor = false;
+                                        crash::guarded (tr ("Plug-in editörü var mı: ") + i->plugin->getName(),
+                                                        [&] { editor = i->plugin->hasEditor(); });
+                                        if (editor)
+                                        {
+                                            crash::step (crash::u8 ("Enstrüman penceresi açılıyor: ") + ch->name);
+                                            safe->actions.showInstrument (*ch);
+                                            crash::step (crash::u8 ("Enstrüman penceresi açık: ") + ch->name);
+                                        }
+                                    }
+                                    catch (const std::exception& e)
+                                    {
+                                        crash::step (crash::u8 ("Enstrüman editörü hatası: ") + juce::String::fromUTF8 (e.what()));
+                                    }
+                                    catch (...)
+                                    {
+                                        crash::step (crash::u8 ("Enstrüman editörü bilinmeyen bir hatayla karşılaştı"));
+                                    }
+                                });
+                            }
+                            catch (const std::exception& e)
+                            {
+                                crash::step (crash::u8 ("Enstrüman yüklenirken hata: ") + juce::String::fromUTF8 (e.what()));
+                            }
+                            catch (...)
+                            {
+                                crash::step (crash::u8 ("Enstrüman yüklenirken bilinmeyen bir hata oluştu"));
+                            }
+                        });
+                },
+                [safe, ch = &c]
+                {
+                    try
+                    {
+                        if (safe == nullptr) return;
+                        safe->retire (safe->engine.setInstrument (*ch, nullptr));
+                        safe->doc.touch();
+                        safe->refreshViews();
+                    }
+                    catch (...)
+                    {
+                    }
                 });
-            },
-            [safe, ch = &c]
+            }
+            catch (const std::exception& e)
             {
-                if (safe == nullptr) return;
-                safe->retire (safe->engine.setInstrument (*ch, nullptr));
-                safe->doc.touch();
-                safe->refreshViews();
-            });
+                crash::step (crash::u8 ("Enstrüman seçici hata: ") + juce::String::fromUTF8 (e.what()));
+            }
+            catch (...)
+            {
+                crash::step (crash::u8 ("Enstrüman seçici bilinmeyen bir hatayla karşılaştı"));
+            }
         };
         actions.showInstrument = [this] (Channel& c)
         {
@@ -2421,6 +2388,7 @@ private:
                     voice.setSensitivity (prefs.voiceSensitivity());
                 });
             }));
+        static_cast<SettingsView*> (settingsWindow->getContentComponent())->setVoiceControl (&voice);
         if (page >= 0) static_cast<SettingsView*> (settingsWindow->getContentComponent())->show (page);
         settingsWindow->setVisible (true);
         settingsWindow->toFront (true);

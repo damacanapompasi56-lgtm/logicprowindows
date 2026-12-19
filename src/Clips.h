@@ -54,6 +54,7 @@ struct Clip
     std::shared_ptr<const RevSetup> rev; // only on a Reverse Reverb region: how to render it again
     std::shared_ptr<const EventSetup> fx; // Event FX: the chain that only this region's sound passes through
     std::shared_ptr<EventRuntime> run;    // its live plug-ins; the engine sets this, a copy of a region never shares them
+    juce::MemoryBlock melodyneState;      // Melodyne ARA plug-in state (pitch, timing, vibrato edits); saved with the project
     std::shared_ptr<const MidiData> midi; // a MIDI region (src is then silent); never changed in place, edits make a new one
 
     bool looped() const { return span > length; }

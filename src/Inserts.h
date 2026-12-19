@@ -524,14 +524,18 @@ struct PluginWindow : juce::DocumentWindow
         auto& p = *insert.plugin;
         juce::AudioProcessorEditor* editor = nullptr;
         juce::String error;
-        crash::step (tr ("Plug-in penceresi açılıyor: ") + p.getName() + (insert.sandbox != nullptr ? " [korumali]" : ""));
-        if (p.hasEditor() && ! crash::guarded (tr ("Plug-in editörü oluşturuluyor: ") + p.getName(),
-                                               [&] { editor = p.createEditorIfNeeded(); }, &error))
+        juce::String pName;
+        bool hasEditor = false;
+        crash::guarded (tr ("Plug-in adı ve editörü denetleniyor: ") + p.getName(),
+                        [&] { pName = p.getName(); hasEditor = p.hasEditor(); }, &error);
+        crash::step (tr ("Plug-in penceresi açılıyor: ") + pName + (insert.sandbox != nullptr ? " [korumali]" : ""));
+        if (hasEditor && ! crash::guarded (tr ("Plug-in editörü oluşturuluyor: ") + pName,
+                                           [&] { editor = p.createEditorIfNeeded(); }, &error))
         {
             editor = nullptr; // whatever it made is left alone; the plug-in is switched off to be safe
             insert.crashed = true;
             insert.bypass = true;
-            toast (p.getName() + tr (": arayüz açılırken çöktü, plug-in kapatıldı. Ayrıntı: crash.log"), Toasts::error);
+            toast (pName + tr (": arayüz açılırken çöktü, plug-in kapatıldı. Ayrıntı: crash.log"), Toasts::error);
         }
         if (editor == nullptr) editor = new juce::GenericAudioProcessorEditor (p);
         setResizable (editor->isResizable(), false);

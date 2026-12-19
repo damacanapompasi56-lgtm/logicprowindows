@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include <memory>
+#include "Crash.h"
 
 #if JUCE_PLUGINHOST_ARA && (JUCE_WINDOWS || JUCE_MAC || JUCE_LINUX)
  #define MS_ARA 1
@@ -85,28 +86,34 @@ namespace melodyne
                                                const juce::AudioBuffer<float>& audio, double rate, double start, double bpm,
                                                const juce::String& name, std::shared_ptr<Bridge> bridge)
         {
-            auto doc = std::unique_ptr<AraDoc> (new AraDoc (audio, rate, start, bpm, name, std::move (bridge)));
-            doc->controller = juce::ARAHostDocumentController::create (std::move (factory), "Masallah Studio",
-                                                                       std::make_unique<Access>(),
-                                                                       std::make_unique<Archive>(),
-                                                                       std::make_unique<Content> (*doc),
-                                                                       std::make_unique<Updates> (doc->bridge),
-                                                                       std::make_unique<Playback> (doc->bridge));
-            if (doc->controller == nullptr) return nullptr;
-
-            const auto roles = ARA::kARAPlaybackRendererRole | ARA::kARAEditorRendererRole | ARA::kARAEditorViewRole;
-            const auto ext = doc->controller->bindDocumentToPluginInstance (plugin, roles, roles);
-            doc->playback = std::make_unique<juce::ARAHostModel::PlaybackRendererInterface> (ext.getPlaybackRendererInterface());
-            doc->editor = std::make_unique<juce::ARAHostModel::EditorRendererInterface> (ext.getEditorRendererInterface());
-
-            auto& dc = doc->controller->getDocumentController();
+            std::unique_ptr<AraDoc> doc;
+            bool ok = crash::guarded (crash::u8 ("Melodyne ARA belge oluşturuluyor: ") + name, [&]
             {
-                const juce::ARAEditGuard guard (dc);
-                doc->model = std::make_unique<Model> (dc, *doc);
-            }
-            doc->model->source.enableAudioSourceSamplesAccess (true); // Melodyne starts reading (and analysing) now
-            if (doc->playback->isValid()) doc->playback->add (doc->model->region);
-            if (doc->editor->isValid()) doc->editor->add (doc->model->region);
+                doc = std::unique_ptr<AraDoc> (new AraDoc (audio, rate, start, bpm, name, std::move (bridge)));
+                doc->controller = juce::ARAHostDocumentController::create (std::move (factory), "Masallah Studio",
+                                                                           std::make_unique<Access>(),
+                                                                           std::make_unique<Archive>(),
+                                                                           std::make_unique<Content> (*doc),
+                                                                           std::make_unique<Updates> (doc->bridge),
+                                                                           std::make_unique<Playback> (doc->bridge));
+                if (doc->controller == nullptr) return false;
+
+                const auto roles = ARA::kARAPlaybackRendererRole | ARA::kARAEditorRendererRole | ARA::kARAEditorViewRole;
+                const auto ext = doc->controller->bindDocumentToPluginInstance (plugin, roles, roles);
+                doc->playback = std::make_unique<juce::ARAHostModel::PlaybackRendererInterface> (ext.getPlaybackRendererInterface());
+                doc->editor = std::make_unique<juce::ARAHostModel::EditorRendererInterface> (ext.getEditorRendererInterface());
+
+                auto& dc = doc->controller->getDocumentController();
+                {
+                    const juce::ARAEditGuard guard (dc);
+                    doc->model = std::make_unique<Model> (dc, *doc);
+                }
+                doc->model->source.enableAudioSourceSamplesAccess (true); // Melodyne starts reading (and analysing) now
+                if (doc->playback->isValid()) doc->playback->add (doc->model->region);
+                if (doc->editor->isValid()) doc->editor->add (doc->model->region);
+                return true;
+            });
+            if (! ok) return nullptr;
             return doc;
         }
 
@@ -357,7 +364,82 @@ namespace melodyne
             head.rate = rate;
             head.bpm = tempo;
             head.samples = startSample();
-            plugin->setPlayHead (&head);
+            crash::guarded (tr ("Melodyne playhead atanıyor"), [&] { plugin->setPlayHead (&head); });
+        }
+
+        // ready for real-time playback: plugin created and (in ARA mode) document bound
+        bool isReady() const { return mode != Mode::starting && plugin != nullptr; }
+
+        // real-time audio processing called from the engine's audio thread during playback.
+        // only logs on error: no per-block logging on the audio thread.
+        void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+        {
+            if (plugin == nullptr || ! activeForPlayback.load() || ! isReady()) return;
+            try
+            {
+                const juce::ScopedLock sl (plugin->getCallbackLock());
+                plugin->processBlock (buffer, midi);
+            }
+            catch (const std::exception& e)
+            {
+                crash::step (juce::String::fromUTF8 ("Melodyne processBlock hata: ") + juce::String::fromUTF8 (e.what()));
+            }
+            catch (...)
+            {
+                crash::step (juce::String::fromUTF8 ("Melodyne processBlock bilinmeyen hata"));
+            }
+        }
+
+        // save the plug-in state (ARA edits included) for project persistence
+        juce::MemoryBlock getState()
+        {
+            juce::MemoryBlock mb;
+            if (plugin != nullptr)
+            {
+                try
+                {
+                    const juce::ScopedLock sl (plugin->getCallbackLock());
+                    plugin->getStateInformation (mb);
+                }
+                catch (const std::exception& e)
+                {
+                    crash::step (juce::String::fromUTF8 ("Melodyne state kaydet hata: ") + juce::String::fromUTF8 (e.what()));
+                }
+                catch (...)
+                {
+                    crash::step (juce::String::fromUTF8 ("Melodyne state kaydet bilinmeyen hata"));
+                }
+            }
+            return mb;
+        }
+
+        // restore the plug-in state (ARA edits included) after project load
+        void setState (const juce::MemoryBlock& state)
+        {
+            if (plugin == nullptr || state.getSize() == 0) return;
+            try
+            {
+                const juce::ScopedLock sl (plugin->getCallbackLock());
+                plugin->setStateInformation (state.getData(), (int) state.getSize());
+            }
+            catch (const std::exception& e)
+            {
+                crash::step (juce::String::fromUTF8 ("Melodyne state yükle hata: ") + juce::String::fromUTF8 (e.what()));
+            }
+            catch (...)
+            {
+                crash::step (juce::String::fromUTF8 ("Melodyne state yükle bilinmeyen hata"));
+            }
+        }
+
+        // tell the session whether the engine should route this region's audio through Melodyne during playback
+        void setActiveForPlayback (bool active) { activeForPlayback.store (active); }
+        bool isActiveForPlayback() const { return activeForPlayback.load(); }
+
+        // update the playhead position seen by the plug-in (audio thread)
+        void setPlayheadPosition (juce::int64 samples)
+        {
+            head.samples = samples;
         }
 
         ~Session()
@@ -381,15 +463,27 @@ namespace melodyne
                 auto self = weak.lock();
                 if (self == nullptr) return;
                 if (factory.get() != nullptr)
-                    self->ara = AraDoc::create (std::move (factory), *self->plugin, self->audio, self->rate, self->start,
-                                                self->head.bpm, self->name, self->bridge);
+                {
+                    bool ok = crash::guarded (crash::u8 ("Melodyne ARA belge bağlanıyor: ") + self->name, [&]
+                    {
+                        self->ara = AraDoc::create (std::move (factory), *self->plugin, self->audio, self->rate, self->start,
+                                                    self->head.bpm, self->name, self->bridge);
+                        return self->ara != nullptr;
+                    });
+                    if (! ok)
+                    {
+                        crash::step (crash::u8 ("Melodyne ARA bağlantısı başarısız, Transfer'e düşülüyor"));
+                        self->ara = nullptr;
+                    }
+                }
                 self->mode = self->ara != nullptr ? Mode::ara : Mode::transfer;
-                self->prepare();
+                bool prepOk = crash::guarded (crash::u8 ("Melodyne hazırlanıyor: ") + self->name, [&] { self->prepare(); });
+                if (! prepOk) self->mode = Mode::transfer;
                 ready (self->mode);
             });
            #else
-            s->mode = Mode::transfer;
-            s->prepare();
+            bool prepOk = crash::guarded (crash::u8 ("Melodyne hazırlanıyor (Transfer): ") + s->name, [&] { s->prepare(); });
+            s->mode = prepOk ? Mode::transfer : Mode::transfer;
             ready (s->mode);
            #endif
         }
@@ -420,6 +514,7 @@ namespace melodyne
         Head head;
         Mode mode = Mode::starting;
         std::atomic<float> progress { 0.0f };
+        std::atomic<bool> activeForPlayback { false }; // engine routes this region's audio through Melodyne during playback
        #if MS_ARA
         std::shared_ptr<AraDoc::Bridge> bridge = std::make_shared<AraDoc::Bridge>();
         std::unique_ptr<AraDoc> ara;

@@ -142,6 +142,7 @@ namespace project
             if (clip.rev != nullptr) co->setProperty ("rev", revio::toVar (*clip.rev));
             const auto fx = clip.run != nullptr ? e.snapshotFx (*clip.run) : clip.fx;
             if (fx != nullptr) co->setProperty ("fx", fxToVar (*fx));
+            if (clip.melodyneState.getSize() > 0) co->setProperty ("melodyne", clip.melodyneState.toBase64Encoding());
             regions.add (var (co));
         }
 
@@ -353,6 +354,8 @@ namespace project
                     e.conform (clip);
                     if (cv.hasProperty ("rev")) clip.rev = revio::fromVar (e, cv.getProperty ("rev", var()), src->file);
                     if (cv.hasProperty ("fx")) clip.fx = fxFromVar (cv.getProperty ("fx", var()));
+                    if (cv.hasProperty ("melodyne"))
+                        clip.melodyneState.fromBase64Encoding (cv.getProperty ("melodyne", var()).toString());
                     clips.push_back (clip);
                 }
                 e.setClips (c, std::move (clips));

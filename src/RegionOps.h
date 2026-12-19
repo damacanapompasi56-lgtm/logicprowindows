@@ -1058,110 +1058,195 @@ inline bool Timeline::handleKey (const juce::KeyPress&) { return false; } // key
 // Transfer otherwise. Melodyne runs inside the program: ARA cannot work across the protected child process
 inline void Timeline::melodyneEdit()
 {
-    const auto sel = selection (true);
-    if (sel.size() != 1 || sel[0].midi != nullptr || sel[0].src == nullptr)
+    try
     {
-        toast (tr ("Melodyne için tek bir ses region'ı seç."), Toasts::error);
-        return;
+        const auto sel = selection (true);
+        if (sel.size() != 1 || sel[0].midi != nullptr || sel[0].src == nullptr)
+        {
+            toast (tr ("Melodyne için tek bir ses region'ı seç."), Toasts::error);
+            return;
+        }
+        if (library == nullptr) return;
+        const auto types = library->list.getTypes();
+        const auto* found = melodyne::find (types);
+        if (found == nullptr)
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Melodyne",
+                tr ("Plug-in listesinde Melodyne yok. Ayarlar > Plug-in'ler'den Melodyne'in VST3 klasörünü ekleyip tarat "
+                    "(genelde C:\\Program Files\\Common Files\\VST3)."));
+            return;
+        }
+        const auto desc = *found;
+
+        // close any existing Melodyne window for a different region (keeps its session for playback)
+        if (melClip != 0 && melClip != sel[0].id)
+            closeMelodyneWindow();
+
+        // the region's dry audio: no gain, fades or loop, its own processing kept
+        const Clip c = sel[0];
+        Clip in = dry (c);
+        in.start = 0.0;
+        const double rate = c.src->rate;
+        auto audio = renderClips ({ in }, 0.0, in.total(), rate);
+
+        crash::step (crash::u8 ("Melodyne açılıyor: ") + desc.name + " (" + desc.fileOrIdentifier + "), region: " + c.title());
+        juce::String error;
+        auto plugin = engine.createPlugin (library->format, desc, error, false);
+        if (plugin == nullptr)
+        {
+            toast (tr ("Melodyne yüklenemedi: ") + error, Toasts::error);
+            return;
+        }
+
+        melClip = c.id;
+        melRate = rate;
+        melSession = std::make_shared<melodyne::Session> (std::move (plugin), std::move (audio), rate, c.start, engine.bpm.load(), c.title());
+
+        auto* panel = new melodyne::Panel (melSession, rate);
+        juce::Component::SafePointer<Timeline> safe (this);
+        panel->onPreview = [safe] (juce::AudioBuffer<float> b, double r)
+        {
+            if (safe != nullptr) safe->engine.playPreview (std::make_shared<const juce::AudioBuffer<float>> (std::move (b)), r);
+        };
+        panel->onStopPreview = [safe] { if (safe != nullptr) safe->engine.stopPreview(); };
+        panel->onApply = [safe] (juce::AudioBuffer<float> b) { if (safe != nullptr) safe->melodyneApply (std::move (b)); };
+        panel->onClose = [safe]
+        {
+            juce::MessageManager::callAsync ([safe] { if (safe != nullptr) safe->closeMelodyneWindow(); });
+        };
+        melWindow = std::make_unique<melodyne::Window> ("Melodyne - " + c.title(), panel);
+        melWindow->onClose = panel->onClose;
+
+        // register with the engine for real-time playback: edits are heard during playback, no separate aktar/uygula needed
+        melSession->setActiveForPlayback (true);
+        engine.registerMelodyne (c.id, melSession);
+
+        // the saved Melodyne state (ARA edits) is applied after the plug-in is prepared, inside begin's callback
+        const juce::MemoryBlock savedState = c.melodyneState;
+        std::weak_ptr<melodyne::Session> weakSession = melSession;
+        juce::Component::SafePointer<melodyne::Panel> shown (panel);
+        melodyne::Session::begin (melSession, [safe, weakSession, savedState = std::move (savedState), shown] (melodyne::Session::Mode m)
+        {
+            crash::step (m == melodyne::Session::Mode::ara ? crash::u8 ("Melodyne: ARA 2 ile bağlandı")
+                                                           : crash::u8 ("Melodyne: ARA yok, Transfer modu"));
+            if (savedState.getSize() > 0)
+                if (auto s = weakSession.lock())
+                    s->setState (savedState);
+            if (shown != nullptr) shown->setMode (m);
+        });
     }
-    if (library == nullptr) return;
-    const auto types = library->list.getTypes();
-    const auto* found = melodyne::find (types);
-    if (found == nullptr)
+    catch (const std::exception& e)
     {
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Melodyne",
-            tr ("Plug-in listesinde Melodyne yok. Ayarlar > Plug-in'ler'den Melodyne'in VST3 klasörünü ekleyip tarat "
-                "(genelde C:\\Program Files\\Common Files\\VST3)."));
-        return;
+        crash::step (juce::String::fromUTF8 ("Melodyne edit hata: ") + juce::String::fromUTF8 (e.what()));
+        toast (tr ("Melodyne hatası: ") + juce::String::fromUTF8 (e.what()), Toasts::error);
     }
-    const auto desc = *found;
-    closeMelodyne();
-
-    // the region's audio as Convert to New Sample File takes it: no gain, fades or loop, its own processing kept
-    const Clip c = sel[0];
-    Clip in = dry (c);
-    in.start = 0.0;
-    const double rate = c.src->rate;
-    auto audio = renderClips ({ in }, 0.0, in.total(), rate);
-
-    crash::step (crash::u8 ("Melodyne açılıyor: ") + desc.name + " (" + desc.fileOrIdentifier + "), region: " + c.title());
-    juce::String error;
-    auto plugin = engine.createPlugin (library->format, desc, error, false);
-    if (plugin == nullptr)
+    catch (...)
     {
-        toast (tr ("Melodyne yüklenemedi: ") + error, Toasts::error);
-        return;
+        crash::step (juce::String::fromUTF8 ("Melodyne edit bilinmeyen hata"));
+        toast (tr ("Melodyne bilinmeyen bir hatayla karşılaştı."), Toasts::error);
     }
-
-    melClip = c.id;
-    melRate = rate;
-    melSession = std::make_shared<melodyne::Session> (std::move (plugin), std::move (audio), rate, c.start, engine.bpm.load(), c.title());
-    auto* panel = new melodyne::Panel (melSession, rate);
-    juce::Component::SafePointer<Timeline> safe (this);
-    panel->onPreview = [safe] (juce::AudioBuffer<float> b, double r)
-    {
-        if (safe != nullptr) safe->engine.playPreview (std::make_shared<const juce::AudioBuffer<float>> (std::move (b)), r);
-    };
-    panel->onStopPreview = [safe] { if (safe != nullptr) safe->engine.stopPreview(); };
-    panel->onApply = [safe] (juce::AudioBuffer<float> b) { if (safe != nullptr) safe->melodyneApply (std::move (b)); };
-    panel->onClose = [safe] // later: the button that asks is inside the window
-    {
-        juce::MessageManager::callAsync ([safe] { if (safe != nullptr) safe->closeMelodyne(); });
-    };
-    melWindow = std::make_unique<melodyne::Window> ("Melodyne - " + c.title(), panel);
-    melWindow->onClose = panel->onClose;
-
-    juce::Component::SafePointer<melodyne::Panel> shown (panel);
-    melodyne::Session::begin (melSession, [shown] (melodyne::Session::Mode m)
-    {
-        crash::step (m == melodyne::Session::Mode::ara ? crash::u8 ("Melodyne: ARA 2 ile bağlandı")
-                                                       : crash::u8 ("Melodyne: ARA yok, Transfer modu"));
-        if (shown != nullptr) shown->setMode (m);
-    });
 }
 
-// "Uygula": Melodyne's output over the region's span becomes the region's new audio file (undoable)
+// "Uygula": Melodyne's output over the region's span becomes the region's new audio file (undoable).
+// normalde ayrı bir adım gerekmemeli: ARA ile düzenlemeler çalma sırasında hemen duyulur.
 inline void Timeline::melodyneApply (juce::AudioBuffer<float> audio)
 {
-    bool done = false;
-    const auto id = melClip;
-    change ([&] (size_t, std::vector<Clip>& list)
+    try
     {
-        for (auto& c : list)
+        bool done = false;
+        const auto id = melClip;
+        change ([&] (size_t, std::vector<Clip>& list)
         {
-            if (c.id != id || c.lock) continue;
-            auto src = engine.writeNewSource (audio, melRate, c.title() + " melodyne");
-            if (src == nullptr) { writeFailed(); return false; }
-            Clip out = c;
-            out.src = src;
-            out.orig = nullptr;
-            out.offset = 0.0;
-            out.name = {};
-            out.reverse = false;
-            out.stretch = 1.0;
-            out.semis = 0.0f;
-            c = out;
-            done = true;
-            return true;
+            for (auto& c : list)
+            {
+                if (c.id != id || c.lock) continue;
+                auto src = engine.writeNewSource (audio, melRate, c.title() + " melodyne");
+                if (src == nullptr) { writeFailed(); return false; }
+                Clip out = c;
+                out.src = src;
+                out.orig = nullptr;
+                out.offset = 0.0;
+                out.name = {};
+                out.reverse = false;
+                out.stretch = 1.0;
+                out.semis = 0.0f;
+                if (melSession != nullptr)
+                    out.melodyneState = melSession->getState();
+                c = out;
+                done = true;
+                return true;
+            }
+            return false;
+        });
+        if (! done)
+        {
+            toast (tr ("Melodyne: region bulunamadı (silinmiş ya da kilitli)."), Toasts::error);
+            return;
         }
-        return false;
-    });
-    if (! done)
-    {
-        toast (tr ("Melodyne: region bulunamadı (silinmiş ya da kilitli)."), Toasts::error);
-        return;
+        toast (tr ("Melodyne düzenlemesi region'a yazıldı (Geri al ile döner)."));
+        closeMelodyneWindow();
     }
-    toast (tr ("Melodyne düzenlemesi region'a yazıldı (Geri al ile döner)."));
-    closeMelodyne();
+    catch (const std::exception& e)
+    {
+        crash::step (juce::String::fromUTF8 ("Melodyne apply hata: ") + juce::String::fromUTF8 (e.what()));
+        toast (tr ("Melodyne apply hatası: ") + juce::String::fromUTF8 (e.what()), Toasts::error);
+    }
+    catch (...)
+    {
+        crash::step (juce::String::fromUTF8 ("Melodyne apply bilinmeyen hata"));
+        toast (tr ("Melodyne apply bilinmeyen bir hatayla karşılaştı."), Toasts::error);
+    }
 }
 
+// close the Melodyne window but keep the session alive for real-time playback.
+// the session stays registered in the engine so edits are heard during playback.
+inline void Timeline::closeMelodyneWindow()
+{
+    if (melWindow == nullptr) return;
+    try
+    {
+        // save the Melodyne plug-in state (ARA edits) before closing the UI
+        if (melSession != nullptr && melClip != 0)
+        {
+            engine.setClipMelodyneState (melClip, melSession->getState());
+            engine.saveMelodyneState (melClip);
+        }
+
+        melWindow.reset();
+
+        // if the session is active for playback, keep it registered in the engine
+        // otherwise unregister and release
+        if (melSession != nullptr && melSession->isActiveForPlayback())
+        {
+            // session remains in engine.melodyneSessions for playback
+        }
+        else
+        {
+            engine.unregisterMelodyne (melClip);
+            melSession = nullptr;
+        }
+        melClip = 0;
+        melRate = 0.0;
+    }
+    catch (const std::exception& e)
+    {
+        crash::step (juce::String::fromUTF8 ("Melodyne close hata: ") + juce::String::fromUTF8 (e.what()));
+    }
+    catch (...)
+    {
+        crash::step (juce::String::fromUTF8 ("Melodyne close bilinmeyen hata"));
+    }
+}
+
+// full close: window and session, used when the region is deleted or project is closed
 inline void Timeline::closeMelodyne()
 {
-    if (melWindow == nullptr && melSession == nullptr) return;
-    engine.stopPreview();
-    melWindow.reset();  // the editor first,
-    melSession.reset(); // then the plug-in (and its ARA document)
-    crash::step (crash::u8 ("Melodyne kapatıldı"));
+    const auto id = melClip;
+    closeMelodyneWindow();          // saves state, closes UI, keeps session if activeForPlayback
+    engine.unregisterMelodyne (id); // force-remove from the engine so playback stops routing through it
+    melSession = nullptr;
+    melClip = 0;
+    melRate = 0.0;
 }
 
 // the region commands of the Shortcuts table; false if the id is not one of them
