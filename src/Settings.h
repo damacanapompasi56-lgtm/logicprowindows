@@ -3,8 +3,6 @@
 #include "Look.h"
 #include "VoiceFiles.h"
 
-namespace voice { class VoiceControl; } // forward declaration: the test display shows its lastHeard()
-
 // the program's own settings (not the project's): kept in prefs.xml next to the audio and plug-in settings
 struct Prefs
 {
@@ -672,7 +670,7 @@ public:
     }
 
     // called from Mixer.h so the test area can show the main recogniser's last heard text
-    void setVoiceControl (voice::VoiceControl* vc) { voiceControl = vc; }
+    template <class VC> void setVoiceControl (VC* vc) { heardSource = [vc] { return vc != nullptr ? vc->lastHeard() : juce::String(); }; }
 
     void updateStatus()
     {
@@ -689,8 +687,8 @@ public:
             where.setColour (juce::Label::textColourId, theme::text);
         }
         else
-                                         where.setText (diagnosticText(),
-                           juce::dontSendNotification);
+        {
+            where.setText (diagnosticText(), juce::dontSendNotification);
             where.setColour (juce::Label::textColourId, juce::Colour (0xffe8735a));
         }
         resetBtn.setEnabled (prefs.voiceFolder().isNotEmpty());
@@ -798,7 +796,7 @@ private:
     juce::Label heardLabel { tr ("Dinlenen: "), {} };
     juce::Label levelLabel { tr ("Seviye: "), {} };
     juce::TextButton testBtn { tr ("Mikrofon testi başlat/durdur") };
-    voice::VoiceControl* voiceControl = nullptr;
+    std::function<juce::String()> heardSource;
     int levelMeterHeight = 0;
     juce::uint32 lastLevelUpdate = 0;
     float currentLevel = 0.0f;
@@ -815,9 +813,9 @@ private:
     void timerCallback() override
     {
         // update the heard text from the main recogniser
-        if (voiceControl != nullptr)
+        if (heardSource)
         {
-            const auto h = voiceControl->lastHeard();
+            const auto h = heardSource();
             if (h.isNotEmpty())
                 heardLabel.setText (tr ("Dinlenen: ") + h, juce::dontSendNotification);
         }
@@ -939,7 +937,7 @@ public:
     void show (int page) { list.selectRow (juce::jlimit (0, pages.size() - 1, page)); }
 
     // pass the main recogniser to the VoicePage so the test area can show its lastHeard()
-    void setVoiceControl (voice::VoiceControl* vc)
+    template <class VC> void setVoiceControl (VC* vc)
     {
         for (auto* p : pages)
             if (auto* vp = dynamic_cast<VoicePage*> (p)) vp->setVoiceControl (vc);
