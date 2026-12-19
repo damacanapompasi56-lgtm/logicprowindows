@@ -1998,6 +1998,14 @@ private:
                                 crash::step (crash::u8 ("Enstrüman yüklenirken bilinmeyen bir hata oluştu"));
                             }
                         });
+                    }
+                    catch (const std::exception& e)
+                    {
+                        crash::step (crash::u8 ("Enstruman secilirken hata: ") + juce::String::fromUTF8 (e.what()));
+                    }
+                    catch (...)
+                    {
+                    }
                 },
                 [safe, ch = &c]
                 {

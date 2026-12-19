@@ -1042,6 +1042,7 @@ private:
     void melodyneEdit();
     void melodyneApply (juce::AudioBuffer<float> audio);
     void closeMelodyne();
+    void closeMelodyneWindow();
 
     // Reverse Reverb: implemented in ReverseOps.h
     const RevSetup* revOf (const Clip& c) const;
