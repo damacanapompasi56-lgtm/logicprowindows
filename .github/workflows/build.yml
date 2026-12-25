@@ -35,13 +35,11 @@ jobs:
 
       - run: cmake --build build --config Release --parallel
 
-      # voice commands (Bölüm 9): offline recognizer (Vosk) + small Turkish model, downloaded HERE (never by the program)
-      # and shipped next to the exe in voice\ (Setup and portable). a failed download does not stop the build: it is
-      # reported as a warning with the real HTTP code, and the package then lacks voice\ (Settings > Sesli Komut >
-      # "Klasörden seç" can point at a model folder)
-      - name: Voice model (Vosk)
+      # voice commands (Bölüm 9): offline recognizer (Vosk) + small Turkish and English models, downloaded HERE (never
+      # by the program) and shipped next to the exe in voice\ (voice\model-tr, voice\model-en; Setup and portable).
+      # a failed download/unpack or a missing model fails the build: the package must always bring both models
+      - name: Voice models (Vosk)
         shell: pwsh
-        continue-on-error: true
         run: |
           $voice = Join-Path (Resolve-Path "${{ steps.app.outputs.dir }}").Path "voice"
           New-Item -ItemType Directory -Force $voice | Out-Null
@@ -56,32 +54,47 @@ jobs:
                 $code = $null
                 if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
                 $why = if ($code) { "HTTP $code" } else { $_.Exception.Message }
-                Write-Host "::warning title=Voice model download::try $i/3 failed: $url -> $why"
+                Write-Host "try $i/3 failed: $url -> $why"
                 Start-Sleep -Seconds (10 * $i)
               }
             }
             return $false
           }
-          try {
-            if (Get-Download "https://github.com/alphacep/vosk-api/releases/download/v0.3.45/vosk-win64-0.3.45.zip" "vosk.zip") {
-              Expand-Archive vosk.zip -DestinationPath vosk-lib -Force
-              Get-ChildItem vosk-lib -Recurse -Filter *.dll | Copy-Item -Destination $voice
-            }
-            if (Get-Download "https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip" "model.zip") {
-              Expand-Archive model.zip -DestinationPath vosk-model -Force
-              $m = Get-ChildItem vosk-model -Directory | Select-Object -First 1
-              Copy-Item $m.FullName (Join-Path $voice "model") -Recurse -Force
-            }
-          } catch {
-            Write-Host "::warning title=Voice model::unpacking failed: $($_.Exception.Message)"
+          function Test-Model([string] $d) {
+            $new = (Test-Path (Join-Path $d "am")) -and (Test-Path (Join-Path $d "conf"))
+            $old = (Test-Path (Join-Path $d "final.mdl")) -and ((Test-Path (Join-Path $d "HCLr.fst")) -or (Test-Path (Join-Path $d "Gr.fst")))
+            return $new -or $old
           }
-          $lib = Test-Path (Join-Path $voice "libvosk.dll")
-          $model = (Test-Path (Join-Path $voice "model\am")) -and (Test-Path (Join-Path $voice "model\conf"))
-          if (-not $lib)   { Write-Host "::warning title=Voice model::libvosk.dll is NOT in the package (voice commands off until a folder is chosen in Settings)" }
-          if (-not $model) { Write-Host "::warning title=Voice model::the Turkish model is NOT in the package (Settings > Sesli Komut > Klasorden sec)" }
-          if ($lib -and $model) { Write-Host "voice\ ready: libvosk.dll + model" }
+          function Get-Model([string] $url, [string] $name, [string] $dest) {
+            $zip = "$name.zip"
+            if (-not (Get-Download $url $zip)) { throw "voice model download failed: $url" }
+            $unpack = "$name-unpack"
+            if (Test-Path $unpack) { Remove-Item $unpack -Recurse -Force }
+            try { Expand-Archive $zip -DestinationPath $unpack -Force }
+            catch { throw "voice model unpack failed: $url -> $($_.Exception.Message)" }
+            $m = Get-ChildItem $unpack -Directory | Select-Object -First 1
+            if (-not $m) { throw "voice model archive has no folder: $url" }
+            if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+            Copy-Item $m.FullName $dest -Recurse -Force
+            if (-not (Test-Model $dest)) { throw "voice model is incomplete: $dest (am/ + conf/ or final.mdl + HCLr.fst missing)" }
+            Write-Host "voice model ready: $dest"
+          }
+          if (-not (Get-Download "https://github.com/alphacep/vosk-api/releases/download/v0.3.45/vosk-win64-0.3.45.zip" "vosk.zip")) {
+            throw "libvosk download failed"
+          }
+          if (Test-Path vosk-lib) { Remove-Item vosk-lib -Recurse -Force }
+          try { Expand-Archive vosk.zip -DestinationPath vosk-lib -Force }
+          catch { throw "libvosk unpack failed: $($_.Exception.Message)" }
+          Get-ChildItem vosk-lib -Recurse -Filter *.dll | Copy-Item -Destination $voice -Force
+          if (-not (Test-Path (Join-Path $voice "libvosk.dll"))) { throw "libvosk.dll is missing after unpacking" }
+          Get-Model "https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip" "vosk-model-small-tr-0.3" (Join-Path $voice "model-tr")
+          Get-Model "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip" "vosk-model-small-en-us-0.15" (Join-Path $voice "model-en")
+          foreach ($m in 'model-tr', 'model-en') {
+            $d = Join-Path $voice $m
+            if (-not (Test-Model $d)) { throw "voice\$m is missing or incomplete" }
+          }
+          Write-Host "voice\ ready: libvosk.dll + model-tr + model-en"
           Get-ChildItem $voice
-          exit 0
 
       # Export (Bölüm 10): MP3 / AAC / MP4 are encoded by ffmpeg, shipped in ffmpeg\ next to the exe (static GPL build:
       # libmp3lame, AAC, libx264). Personal use; the licence file goes along
@@ -160,7 +173,18 @@ jobs:
           foreach ($sub in 'voice', 'ffmpeg') {   # voice commands and Export (MP3 / AAC / MP4) need these folders
             $src = Join-Path (Split-Path "${{ steps.app.outputs.exe }}") $sub
             if (Test-Path $src) { Copy-Item $src $out -Recurse }
+            elseif ($sub -eq 'voice') { Write-Error "voice\ is missing from the build output"; exit 1 }
             else { Write-Host "::warning title=Portable::$sub\ is not in the portable folder" }
+          }
+          # the portable package must carry the recognizer and both models
+          if (-not (Test-Path (Join-Path $out "voice\libvosk.dll"))) { Write-Error "voice\libvosk.dll is missing from the portable folder"; exit 1 }
+          $tr = Join-Path $out "voice\model-tr"
+          if (-not ((Test-Path (Join-Path $tr "final.mdl")) -or ((Test-Path (Join-Path $tr "am")) -and (Test-Path (Join-Path $tr "conf"))))) {
+            Write-Error "voice\model-tr is missing or incomplete in the portable folder"; exit 1
+          }
+          $en = Join-Path $out "voice\model-en"
+          if (-not ((Test-Path (Join-Path $en "am")) -and (Test-Path (Join-Path $en "conf")))) {
+            Write-Error "voice\model-en is missing or incomplete in the portable folder"; exit 1
           }
           # the portable copy must run its own sandbox host (same exe, its own folder)
           $exe = Join-Path $out (Split-Path "${{ steps.app.outputs.exe }}" -Leaf)

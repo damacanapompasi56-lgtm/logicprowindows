@@ -92,6 +92,16 @@ if(WIN32)
     target_link_libraries(${APP_TARGET} PRIVATE dbghelp dwmapi)
 endif()
 
+# voice models next to the exe (Debug reads the same voice\ folder as Release): copies <repo>/voice or the Release
+# output's voice\ (voice\model-tr, voice\model-en, libvosk) into the built exe's folder
+add_custom_command(TARGET ${APP_TARGET} POST_BUILD
+    COMMAND ${CMAKE_COMMAND}
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DRELEASE_DIR=${CMAKE_CURRENT_BINARY_DIR}/${APP_TARGET}_artefacts/Release"
+        "-DTARGET_DIR=$<TARGET_FILE_DIR:${APP_TARGET}>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare-voice.cmake"
+    VERBATIM)
+
 # for the build workflow and the installer: names and paths, one KEY=value per line
 set(APP_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/${APP_TARGET}_artefacts/Release")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/appinfo.txt"

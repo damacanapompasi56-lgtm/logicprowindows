@@ -69,7 +69,11 @@ namespace voice
         static const std::pair<const char*, int> table[] {
             { "sifir", 0 }, { "bir", 1 }, { "iki", 2 }, { "uc", 3 }, { "dort", 4 }, { "bes", 5 }, { "alti", 6 },
             { "yedi", 7 }, { "sekiz", 8 }, { "dokuz", 9 }, { "on", 10 }, { "yirmi", 20 }, { "otuz", 30 }, { "kirk", 40 },
-            { "elli", 50 }, { "altmis", 60 }, { "yetmis", 70 }, { "seksen", 80 }, { "doksan", 90 }, { "yuz", 100 } };
+            { "elli", 50 }, { "altmis", 60 }, { "yetmis", 70 }, { "seksen", 80 }, { "doksan", 90 }, { "yuz", 100 },
+            { "zero", 0 }, { "one", 1 }, { "two", 2 }, { "three", 3 }, { "four", 4 }, { "five", 5 }, { "six", 6 },
+            { "seven", 7 }, { "eight", 8 }, { "nine", 9 }, { "ten", 10 }, { "twenty", 20 }, { "thirty", 30 },
+            { "forty", 40 }, { "fifty", 50 }, { "sixty", 60 }, { "seventy", 70 }, { "eighty", 80 }, { "ninety", 90 },
+            { "hundred", 100 } };
         auto value = [] (const juce::String& word) { for (auto& [k, v] : table) if (word == k) return v; return -1; };
         double total = -1.0;
         int lastPlace = 1000;
@@ -78,7 +82,8 @@ namespace voice
             const int v = value (w[i]);
             if (v < 0)
             {
-                if (w[i] == "bucuk" && total >= 0.0) { total += 0.5; ++i; }
+                if ((w[i] == "bucuk" || w[i] == "half") && total >= 0.0) { total += 0.5; ++i; continue; }
+                if (w[i] == "and" && total >= 0.0) { ++i; continue; }
                 break;
             }
             if (v == 100) { total = (total < 0.0 ? 1.0 : total) * 100.0; lastPlace = 100; ++i; continue; }
@@ -135,35 +140,36 @@ namespace voice
         {
             const int at = i;
             const double n = number (w, i);
-            if (n >= 0.0 && i < w.size() && (w[i].startsWith ("saniye") || w[i] == "sn" || w[i].startsWith ("dakika")))
-                secs = w[i].startsWith ("dakika") ? n * 60.0 : n;
+            if (n >= 0.0 && i < w.size() && (w[i].startsWith ("saniye") || w[i] == "sn" || w[i].startsWith ("dakika")
+                                             || w[i].startsWith ("second") || w[i].startsWith ("minute")))
+                secs = (w[i].startsWith ("dakika") || w[i].startsWith ("minute")) ? n * 60.0 : n;
             if (i == at) ++i;
         }
-        const bool rec = has ({ "kayd", "kayit" });
-        if (secs >= 0.0 && has ({ "geri", "ger" }))
+        const bool rec = has ({ "kayd", "kayit", "record" });
+        if (secs >= 0.0 && has ({ "geri", "ger", "back", "backward" }))
         {
             c.seconds = secs;
-            c.kind = rec && has ({ "basla", "bas" }) && ! has ({ "basa" }) ? Command::backAndRecord : Command::back;
+            c.kind = rec && has ({ "basla", "bas", "start" }) && ! has ({ "basa" }) ? Command::backAndRecord : Command::back;
             return c;
         }
-        if (secs >= 0.0 && has ({ "ileri" })) { c.seconds = secs; c.kind = Command::forward; return c; }
+        if (secs >= 0.0 && has ({ "ileri", "forward" })) { c.seconds = secs; c.kind = Command::forward; return c; }
 
-        if (rec && has ({ "sil" }))                          { c.kind = Command::deleteLast; return c; }
-        if (rec && has ({ "durdur", "bitir", "kes" }))       { c.kind = Command::recordStop; return c; }
-        if (rec && has ({ "basla", "al" }))                  { c.kind = Command::recordStart; return c; }
-        if (has ({ "metronom" }))                            { c.kind = has ({ "kapa" }) ? Command::metroOff : Command::metroOn; return c; }
-        if (has ({ "sustur" }))                              { c.kind = Command::mute; return c; }
-        if (exact ({ "ses", "sesi" }) || has ({ "sesi" }))
+        if (rec && has ({ "sil", "delete", "remove" }))      { c.kind = Command::deleteLast; return c; }
+        if (rec && has ({ "durdur", "bitir", "kes", "stop" })) { c.kind = Command::recordStop; return c; }
+        if (rec && has ({ "basla", "al", "start" }))          { c.kind = Command::recordStart; return c; }
+        if (has ({ "metronom", "metronome" }))                { c.kind = has ({ "kapa", "off" }) ? Command::metroOff : Command::metroOn; return c; }
+        if (has ({ "sustur", "mute" }))                       { c.kind = Command::mute; return c; }
+        if (exact ({ "ses", "sesi", "volume" }) || has ({ "sesi" }))
         {
-            if (has ({ "kis", "azal", "dusur" }))            { c.kind = Command::volumeDown; return c; }
-            if (has ({ "ac", "yuksel", "artir", "arttir" })) { c.kind = Command::volumeUp; return c; }
-            if (has ({ "kapa" }))                            { c.kind = Command::mute; return c; }
+            if (has ({ "kis", "azal", "dusur", "down", "lower", "decrease" })) { c.kind = Command::volumeDown; return c; }
+            if (has ({ "ac", "yuksel", "artir", "arttir", "up", "raise", "increase" })) { c.kind = Command::volumeUp; return c; }
+            if (has ({ "kapa", "off" }))                      { c.kind = Command::mute; return c; }
         }
-        if (has ({ "basa" }))                                { c.kind = Command::home; return c; }
-        if (has ({ "geri" }) && exact ({ "al" }))            { c.kind = Command::undo; return c; }
-        if (exact ({ "undo" }))                              { c.kind = Command::undo; return c; }
-        if (has ({ "oynat", "cal" }) || exact ({ "baslat" })) { c.kind = Command::play; return c; }
-        if (exact ({ "dur", "durdur" }))                     { c.kind = Command::stop; return c; }
+        if (has ({ "basa", "beginning", "start" }))           { c.kind = Command::home; return c; }
+        if (has ({ "geri" }) && exact ({ "al" }))             { c.kind = Command::undo; return c; }
+        if (exact ({ "undo" }))                               { c.kind = Command::undo; return c; }
+        if (has ({ "oynat", "cal", "play" }) || exact ({ "baslat" })) { c.kind = Command::play; return c; }
+        if (exact ({ "dur", "durdur", "stop" }))              { c.kind = Command::stop; return c; }
         return c;
     }
 
@@ -193,17 +199,30 @@ namespace voice
     }
 
     // the only words the recognizer may hear (Vosk grammar, JSON); anything else becomes [unk]
-    inline juce::String grammar (const juce::String& wake)
+    inline juce::String grammar (const juce::String& wake, const juce::String& language = "tr")
     {
-        juce::StringArray list { wake.toLowerCase().trim() };
-        for (auto* w : { "kaydı", "kayıt", "kaydı başlat", "kaydı durdur", "kaydı bitir", "son kaydı sil", "başlat", "başla",
-                         "durdur", "dur", "bitir", "oynat", "çal", "başa dön", "başa", "dön", "son", "sil", "saniye", "dakika",
-                         "geri", "geriye", "ileri", "ileriye", "al", "geri al", "ve", "metronom", "metronomu", "metronomu aç",
-                         "metronomu kapat", "aç", "kapat", "ses", "sesi", "sesi kıs", "sesi aç", "kıs", "azalt", "yükselt",
-                         "kanal", "kanalı", "kanalı sustur", "sustur", "sıfır", "bir", "iki", "üç", "dört", "beş", "altı",
-                         "yedi", "sekiz", "dokuz", "on", "yirmi", "otuz", "kırk", "elli", "altmış", "yetmiş", "seksen",
-                         "doksan", "yüz", "buçuk", "[unk]" })
-            list.add (juce::String::fromUTF8 (w));
+        juce::StringArray list { language == "en" ? fold (wake) : wake.toLowerCase().trim() };
+        if (language == "en")
+        {
+            for (auto* w : { "record", "recording", "start", "stop", "play", "go", "to", "the", "beginning", "back",
+                             "forward", "delete", "last", "remove", "undo", "metronome", "on", "off", "volume", "up",
+                             "down", "lower", "raise", "increase", "decrease", "mute", "channel", "seconds", "second",
+                             "minutes", "minute", "zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
+                             "nine", "ten", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty",
+                             "ninety", "hundred", "half", "and", "[unk]" })
+                list.add (w);
+        }
+        else
+        {
+            for (auto* w : { "kaydı", "kayıt", "kaydı başlat", "kaydı durdur", "kaydı bitir", "son kaydı sil", "başlat", "başla",
+                             "durdur", "dur", "bitir", "oynat", "çal", "başa dön", "başa", "dön", "son", "sil", "saniye", "dakika",
+                             "geri", "geriye", "ileri", "ileriye", "al", "geri al", "ve", "metronom", "metronomu", "metronomu aç",
+                             "metronomu kapat", "aç", "kapat", "ses", "sesi", "sesi kıs", "sesi aç", "kıs", "azalt", "yükselt",
+                             "kanal", "kanalı", "kanalı sustur", "sustur", "sıfır", "bir", "iki", "üç", "dört", "beş", "altı",
+                             "yedi", "sekiz", "dokuz", "on", "yirmi", "otuz", "kırk", "elli", "altmış", "yetmiş", "seksen",
+                             "doksan", "yüz", "buçuk", "[unk]" })
+                list.add (juce::String::fromUTF8 (w));
+        }
         juce::Array<juce::var> arr;
         for (auto& s : list) arr.add (s);
         return juce::JSON::toString (juce::var (arr), true);
@@ -240,6 +259,20 @@ namespace voice
         check ("maşallah kanalı sustur", Command::mute);
         check ("maşallah geri al", Command::undo);
         check ("şey maşalla kaydı başlat", Command::recordStart); // words before it, "h" dropped
+        check ("masallah start recording", Command::recordStart);
+        check ("masallah stop recording", Command::recordStop);
+        check ("masallah play", Command::play);
+        check ("masallah stop", Command::stop);
+        check ("masallah go to the beginning", Command::home);
+        check ("masallah delete last recording", Command::deleteLast);
+        check ("masallah ten seconds back", Command::back, 10.0);
+        check ("masallah twenty seconds forward", Command::forward, 20.0);
+        check ("masallah ten seconds back and start recording", Command::backAndRecord, 10.0);
+        check ("masallah metronome off", Command::metroOff);
+        check ("masallah volume up", Command::volumeUp);
+        check ("masallah volume down", Command::volumeDown);
+        check ("masallah mute", Command::mute);
+        check ("masallah undo", Command::undo);
         juce::String rest;
         ok = ok && ! afterWake (juce::String::fromUTF8 ("kaydı başlat"), juce::String::fromUTF8 ("Maşallah"), rest); // no wake word: no command
         int i = 0;
@@ -247,6 +280,7 @@ namespace voice
         i = 0;
         ok = ok && number (words (juce::String::fromUTF8 ("kırk iki")), i) == 42.0;
         ok = ok && juce::JSON::parse (grammar ("maşallah")).isArray();
+        ok = ok && juce::JSON::parse (grammar ("masallah", "en")).isArray();
         return ok;
     }
 
@@ -304,7 +338,7 @@ public:
         {
             case State::off:       return tr ("Kapalı");
             case State::noLibrary: return tr ("Tanıma kütüphanesi (libvosk) bulunamadı") + crash::u8 (" — Ayarlar > Sesli Komut > Klasörden seç");
-            case State::noModel:   return tr ("Türkçe ses modeli bulunamadı") + crash::u8 (" — Ayarlar > Sesli Komut > Klasörden seç");
+            case State::noModel:   return tr ("Ses modeli bulunamadı") + crash::u8 (" (") + voice::languageLabel (voice::requestedLanguage()) + crash::u8 (") — Ayarlar > Sesli Komut > Klasörden seç");
             case State::noDevice:  return tr ("Mikrofon açılamadı: ") + problem;
             case State::loading:   return tr ("Model yükleniyor…");
             case State::listening: return prefs.voicePushToTalk() ? tr ("Hazır (bas-konuş)") : tr ("Dinliyor: \"") + prefs.voiceWake() + "\"";
@@ -333,10 +367,12 @@ public:
     {
         stop();
         voice::customFolder() = prefs.voiceFolder();
+        voice::languagePref() = prefs.voiceLanguage();
         crash::step (crash::u8 ("Sesli komut başlatılıyor: ") + voice::describe());
         if (! vosk.lib && ! loadLibrary()) { setState (State::noLibrary); return; }
         const auto model = voice::findModel();
-        if (! model.isDirectory()) { problem = tr ("Türkçe ses modeli bulunamadı"); setState (State::noModel); return; }
+        if (! model.isDirectory()) { problem = tr ("Ses modeli bulunamadı"); setState (State::noModel); return; }
+        const auto language = voice::activeLanguage();
 
         devices = std::make_unique<juce::AudioDeviceManager>();
        #if JUCE_WINDOWS
@@ -363,7 +399,7 @@ public:
         sensitivity = prefs.voiceSensitivity();
         setState (State::loading);
         quit = false;
-        worker = std::thread ([this, model] { run (model); });
+        worker = std::thread ([this, model, language] { run (model, language); });
         devices->addAudioCallback (this);
     }
 
@@ -434,13 +470,13 @@ private:
     }
 
     // --- worker: the recognizer ---
-    void run (juce::File modelDir)
+    void run (juce::File modelDir, juce::String language)
     {
         crash::setThreadRole ("sesli komut");
         vosk.logLevel (-1);
         void* model = vosk.modelNew (modelDir.getFullPathName().toRawUTF8());
         if (model == nullptr) { problem = tr ("model açılamadı") + crash::u8 (" (") + modelDir.getFullPathName() + ")"; setState (State::noModel); return; }
-        void* rec = vosk.recNewGrm (model, 16000.0f, voice::grammar (wakeWord).toRawUTF8());
+        void* rec = vosk.recNewGrm (model, 16000.0f, voice::grammar (wakeWord, language).toRawUTF8());
         if (rec == nullptr) { vosk.modelFree (model); setState (State::noModel); return; }
         setState (State::listening);
 

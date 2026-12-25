@@ -32,6 +32,7 @@ struct Prefs
     int voiceSensitivity() const     { return file.getIntValue ("voiceSensitivity", 60); }
     bool voicePushToTalk() const     { return file.getBoolValue ("voicePtt", false); }
     juce::String voiceFolder() const { return file.getValue ("voiceFolder", {}); } // chosen in Settings; empty = the bundled voice/
+    juce::String voiceLanguage() const { return file.getValue ("voiceLanguage", "tr"); } // "tr" (default), "en", "auto"
 
     // Dosyalar / Kütüphane: sample library folders (the browser of the drum editor), recordings folder
     juce::StringArray libraryFolders() const
@@ -605,6 +606,21 @@ public:
         enabled.setToggleState (prefs.voiceEnabled(), juce::dontSendNotification);
         enabled.onClick = [this] { prefs.set ("voiceEnabled", enabled.getToggleState()); changedNow(); };
 
+        language.addItem (juce::String::fromUTF8 ("Türkçe"), 1);
+        language.addItem ("English", 2);
+        language.addItem (tr ("Otomatik"), 3);
+        {
+            const auto l = prefs.voiceLanguage();
+            language.setSelectedId (l == "en" ? 2 : l == "auto" ? 3 : 1, juce::dontSendNotification);
+        }
+        language.onChange = [this]
+        {
+            const int id = language.getSelectedId();
+            prefs.set ("voiceLanguage", id == 2 ? "en" : id == 3 ? "auto" : "tr");
+            updateStatus();
+            changedNow();
+        };
+
         wake.setText (prefs.voiceWake(), juce::dontSendNotification);
         wake.onTextChange = [this] { if (wake.getText().trim().isNotEmpty()) { prefs.set ("voiceWake", wake.getText().trim()); changedNow(); } };
 
@@ -645,7 +661,7 @@ public:
         status.setColour (juce::Label::textColourId, theme::text);
         where.setFont (Fonts::regular (11.0f));
         where.setColour (juce::Label::textColourId, theme::dim);
-        for (auto* c : std::initializer_list<juce::Component*> { &enabled, &wake, &mic, &sensitivity, &ptt, &pickBtn, &resetBtn, &status, &where })
+        for (auto* c : std::initializer_list<juce::Component*> { &enabled, &language, &wake, &mic, &sensitivity, &ptt, &pickBtn, &resetBtn, &status, &where })
             addAndMakeVisible (c);
         updateStatus();
 
@@ -675,11 +691,13 @@ public:
     void updateStatus()
     {
         voice::customFolder() = prefs.voiceFolder();
+        voice::languagePref() = prefs.voiceLanguage();
         const auto libFile = voice::findLibrary();
         const auto modelDir = voice::findModel();
         const bool lib = libFile.existsAsFile(), model = modelDir.isDirectory();
+        const auto label = voice::languageLabel (model ? voice::activeLanguage() : voice::requestedLanguage());
         status.setText ((lib ? tr ("Tanıma motoru (Vosk): hazır") : tr ("Tanıma motoru (Vosk): yok"))
-                            + "   •   " + (model ? tr ("Türkçe model: hazır") : tr ("Türkçe model: yok")),
+                            + "   •   " + label + (model ? tr (" modeli: hazır") : tr (" modeli: yok")),
                         juce::dontSendNotification);
         if (lib && model)
         {
@@ -698,6 +716,7 @@ public:
     juce::String diagnosticText() const
     {
         voice::customFolder() = prefs.voiceFolder();
+        voice::languagePref() = prefs.voiceLanguage();
         return voice::diagnostic();
     }
 
@@ -705,7 +724,7 @@ public:
     // package). nothing is downloaded
     void pick()
     {
-        chooser = std::make_unique<juce::FileChooser> (crash::u8 ("Ses modeli klasörünü seçin (vosk-model-small-tr …)"),
+        chooser = std::make_unique<juce::FileChooser> (crash::u8 ("Ses modeli klasörünü seçin (vosk-model-small-tr / vosk-model-small-en ...)"),
                                                        juce::File::getSpecialLocation (juce::File::userHomeDirectory));
         juce::Component::SafePointer<VoicePage> safe (this);
         chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
@@ -734,14 +753,16 @@ public:
         wake.setBounds (row (tr ("Tetikleme kelimesi")).removeFromLeft (200));
         note (tr ("Yalnız bu kelimeden sonra söylenen kısa cümle komut sayılır; kayıtta söyledikleriniz komut olarak algılanmaz."));
         heading (tr ("Tanıma"));
+        language.setBounds (row (tr ("Tanıma dili")).removeFromLeft (200));
+        note (tr ("Seçilen dil modeli (voice\\model-tr / voice\\model-en) ve komut sözlüğünü belirler. Otomatik: paketteki eski model varsa o, yoksa sistem dili."), 34);
         status.setBounds (row (tr ("Durum")).removeFromLeft (520));
         where.setBounds (row ({}, 20).removeFromLeft (560));
         auto b = row (crash::u8 ("Model klasörü"));
         pickBtn.setBounds (b.removeFromLeft (170));
         b.removeFromLeft (8);
         resetBtn.setBounds (b.removeFromLeft (200));
-        note (crash::u8 ("Çevrimdışı çalışır (Vosk, küçük Türkçe model); ses bilgisayardan çıkmaz. Model kurulum paketinde ve portable "
-                       "klasörde (voice\\) gelir; program internetten bir şey indirmez. Başka bir modeli kullanmak için klasörünü seçin."), 48);
+        note (tr ("Çevrimdışı çalışır (Vosk, küçük Türkçe ve İngilizce modeller); ses bilgisayardan çıkmaz. Modeller kurulum paketinde ve portable "
+                 "klasörde (voice\\model-tr, voice\\model-en) gelir; program internetten bir şey indirmez. Başka bir modeli kullanmak için klasörünü seçin."), 48);
         heading (tr ("Dinleme"));
         mic.setBounds (row (tr ("Mikrofon")).removeFromLeft (320));
         note (tr ("Komut dinleme ayrı bir giriş akışıdır: kayıt aldığınız ses kartından bağımsız çalışır, kaydı etkilemez."));
@@ -786,7 +807,7 @@ private:
     std::function<void()> onChange;
     juce::ToggleButton enabled, ptt;
     juce::TextEditor wake;
-    juce::ComboBox mic;
+    juce::ComboBox mic, language;
     juce::Slider sensitivity { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
     juce::TextButton pickBtn, resetBtn;
     juce::Label status, where;

@@ -60,8 +60,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#ExeDir}\{#AppFile}.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; debug symbols: crash.log then shows function names and line numbers
 Source: "{#ExeDir}\{#AppFile}.pdb"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-; voice commands: libvosk + its runtime DLLs and the small Turkish model (downloaded by the build into voice\)
-Source: "{#ExeDir}\voice\*"; DestDir: "{app}\voice"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+; voice commands: libvosk + its runtime DLLs and the small Turkish and English models (downloaded by the build into
+; voice\model-tr and voice\model-en). no skipifsourcedoesntexist: the installer build fails when a model is missing
+Source: "{#ExeDir}\voice\*"; DestDir: "{app}\voice"; Excludes: "model-tr\*,model-en\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#ExeDir}\voice\model-tr\*"; DestDir: "{app}\voice\model-tr"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#ExeDir}\voice\model-en\*"; DestDir: "{app}\voice\model-en"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Export: ffmpeg encodes MP3, AAC / M4A and MP4 (downloaded by the build into ffmpeg\)
 Source: "{#ExeDir}\ffmpeg\*"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
@@ -74,6 +77,8 @@ Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDum
 
 [UninstallDelete]
 ; files the program writes next to itself (none by design) and the folders the installer made
+Type: dirifempty; Name: "{app}\voice\model-tr"
+Type: dirifempty; Name: "{app}\voice\model-en"
 Type: dirifempty; Name: "{app}\voice"
 Type: dirifempty; Name: "{app}\ffmpeg"
 Type: dirifempty; Name: "{app}"

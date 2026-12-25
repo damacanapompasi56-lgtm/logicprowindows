@@ -69,6 +69,12 @@ public:
         startTimerHz (4);
     }
 
+    ~PluginPicker() override
+    {
+        makers.setModel (nullptr);
+        plugins.setModel (nullptr);
+    }
+
     void paint (juce::Graphics& g) override
     {
         g.fillAll (juce::Colour (0xff1d2228));

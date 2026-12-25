@@ -1315,6 +1315,7 @@ public:
         mixerPanel.setStripWidth (prefs.stripWidth());
         engine.sandboxed = prefs.sandboxPlugins();
         voice::customFolder() = prefs.voiceFolder();
+        voice::languagePref() = prefs.voiceLanguage();
         crash::step (crash::u8 ("Ayarlar: korumalı mod ") + (engine.sandboxed ? "acik" : "kapali") + "  |  " + voice::describe()
                      + "  |  debug.log: " + crash::debugLogFile().getFullPathName());
         applySignature();
@@ -2505,7 +2506,8 @@ private:
     bool pttKey = false;
     juce::String voiceConfig() const
     {
-        return juce::String ((int) prefs.voiceEnabled()) + "|" + prefs.voiceWake() + "|" + prefs.voiceMic() + "|" + juce::String ((int) prefs.voicePushToTalk());
+        return juce::String ((int) prefs.voiceEnabled()) + "|" + prefs.voiceWake() + "|" + prefs.voiceMic() + "|" + juce::String ((int) prefs.voicePushToTalk())
+             + "|" + prefs.voiceLanguage();
     }
     juce::String shownVoice { voiceConfig() };
     StartPage startPage { recent, devices };
