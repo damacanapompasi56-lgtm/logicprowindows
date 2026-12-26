@@ -1473,6 +1473,7 @@ public:
         micBtn.setClickingTogglesState (false);
         micBtn.onClick = [this]
         {
+            if (voice.state() == VoiceControl::State::loading) return;
             if (prefs.voicePushToTalk() && voice.running()) return; // held = talk, see onStateChange
             prefs.set ("voiceEnabled", ! voice.running());
             applyVoice();
@@ -1538,6 +1539,30 @@ public:
                 engine.locate (juce::jmax (0.0, pos - c.seconds));
                 recordPressed();
                 break;
+            case K::rerecord:
+            {
+                if (engine.recording) finishRecord();
+                if (engine.playing) engine.stopOrRewind();
+                if (! lastTakes.empty())
+                {
+                    Doc::Lists lists;
+                    for (auto& [ch, id] : lastTakes)
+                    {
+                        bool live = false;
+                        for (auto& t : engine.tracks) live = live || t.get() == ch;
+                        if (! live) continue;
+                        auto list = engine.getClips (*ch);
+                        const auto before = list.size();
+                        list.erase (std::remove_if (list.begin(), list.end(), [id = id] (const Clip& x) { return x.id == id; }), list.end());
+                        if (list.size() != before) lists.emplace_back (ch, std::move (list));
+                    }
+                    lastTakes.clear();
+                    if (! lists.empty()) { doc.setClipLists (engine, std::move (lists)); timeline.reloadClips(); }
+                    if (lastRecordStart >= 0.0) engine.locate (lastRecordStart);
+                }
+                recordPressed();
+                break;
+            }
             case K::deleteLast:
             {
                 if (engine.recording) finishRecord();
@@ -1553,6 +1578,7 @@ public:
                     if (list.size() != before) lists.emplace_back (ch, std::move (list));
                 }
                 lastTakes.clear();
+                lastRecordStart = -1.0;
                 if (lists.empty()) { toast (tr ("Silinecek kayıt yok")); return; }
                 doc.setClipLists (engine, std::move (lists));
                 timeline.reloadClips();
@@ -1718,11 +1744,16 @@ public:
             if (k == juce::KeyPress (' ')) { tap.triggerClick(); return true; }
             return false;
         }
-        void timerCallback() override { repaint (getLocalBounds().removeFromTop (40)); }
+        void timerCallback() override
+        {
+            const double b = engine.bpm.load();
+            if (! juce::approximatelyEqual (b, shownBpm)) { shownBpm = b; repaint (getLocalBounds().removeFromTop (40)); }
+        }
         Lcd& lcd;
         Engine& engine;
         juce::TextButton tap;
         int taps = 0;
+        double shownBpm = -1.0;
     };
 
     void showTapPanel()
@@ -2333,8 +2364,11 @@ private:
                           : projectFile == juce::File()
                                 ? documentsFolder().getChildFile ("Recordings")
                                 : projectFile.getParentDirectory().getChildFile ("Recordings");
+        const double startPos = engine.position.load();
         if (! engine.startRecord (folder))
             info (tr ("Kayıt dosyası oluşturulamadı: ") + folder.getFullPathName());
+        else
+            lastRecordStart = startPos;
     }
 
     // stops, then puts every take on its track as a region (one undo step)
@@ -2342,6 +2376,7 @@ private:
     {
         const auto takes = engine.endRecord();
         lastTakes.clear();
+        if (! takes.empty()) lastRecordStart = takes.front().start;
 
         // what was recorded arrived late by the device latency, so the regions move earlier by that much
         auto* device = devices.getCurrentAudioDevice();
@@ -2503,6 +2538,7 @@ private:
     IconButton micBtn { tr ("Sesli komut"), icons::mic(), juce::Colour (0xff4cd07d) };
     VoiceControl voice { prefs };
     std::vector<std::pair<Channel*, int>> lastTakes; // the regions of the last recording
+    double lastRecordStart = -1.0;
     bool pttKey = false;
     juce::String voiceConfig() const
     {

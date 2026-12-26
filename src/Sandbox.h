@@ -255,7 +255,7 @@ namespace sandbox
         // (the object itself may be built on a loading thread, where no timer may start)
         void attach()
         {
-            if (! timerRunning && juce::MessageManager::existsAndIsCurrentThread()) { startTimerHz (30); timerRunning = true; }
+            if (! timerRunning && juce::MessageManager::existsAndIsCurrentThread()) { startTimerHz (15); timerRunning = true; }
         }
 
         // --- AudioPluginInstance ---
@@ -271,7 +271,7 @@ namespace sandbox
 
         void prepareToPlay (double rate, int block) override
         {
-            if (! timerRunning && juce::MessageManager::existsAndIsCurrentThread()) { startTimerHz (30); timerRunning = true; }
+            if (! timerRunning && juce::MessageManager::existsAndIsCurrentThread()) { startTimerHz (15); timerRunning = true; }
             if (dead) return;
             auto m = msg ("prepare");
             m.setProperty ("rate", rate, nullptr);
@@ -442,12 +442,18 @@ namespace sandbox
 
         void markDead()
         {
-            if (! dead.exchange (true))
+            if (dead.exchange (true)) return;
+            if (juce::MessageManager::existsAndIsCurrentThread()) // the audio thread never writes a file
                 crash::note (tr ("Korumalı plug-in yanıt vermiyor: ") + desc.name);
+            else
+                deadNotePending.store (true);
         }
 
         void timerCallback() override
         {
+            if (deadNotePending.exchange (false))
+                crash::note (tr ("Korumalı plug-in yanıt vermiyor: ") + desc.name);
+            if (dead) { stopTimer(); return; }
             if (proc->lost || (pid > 0 && ! ipc::processAlive (pid))) markDead();
             if (dead) return;
             auto& s = *shared();
@@ -488,6 +494,7 @@ namespace sandbox
         juce::uint32 lateSince = 0, lastAliveCheck = 0;
         int pid = 0;
         std::atomic<bool> dead { false };
+        std::atomic<bool> deadNotePending { false };
         std::vector<uint32_t> seenOut;
         std::vector<int> seenGesture;
     };

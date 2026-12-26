@@ -818,6 +818,7 @@ private:
     juce::Label levelLabel { tr ("Seviye: "), {} };
     juce::TextButton testBtn { tr ("Mikrofon testi başlat/durdur") };
     std::function<juce::String()> heardSource;
+    juce::String shownHeard;
     int levelMeterHeight = 0;
     juce::uint32 lastLevelUpdate = 0;
     float currentLevel = 0.0f;
@@ -831,14 +832,24 @@ private:
         if (! testActive) { currentLevel = 0.0f; levelLabel.setText (tr ("Seviye: --"), juce::dontSendNotification); repaint(); }
     }
 
+    void visibilityChanged() override
+    {
+        if (isShowing()) startTimer (50);
+        else stopTimer();
+    }
+
     void timerCallback() override
     {
+        if (! isShowing()) return;
         // update the heard text from the main recogniser
         if (heardSource)
         {
             const auto h = heardSource();
-            if (h.isNotEmpty())
+            if (h.isNotEmpty() && h != shownHeard)
+            {
+                shownHeard = h;
                 heardLabel.setText (tr ("Dinlenen: ") + h, juce::dontSendNotification);
+            }
         }
         // simple level meter: when testing, show a decaying level
         if (testActive)

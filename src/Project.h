@@ -143,6 +143,7 @@ namespace project
             const auto fx = clip.run != nullptr ? e.snapshotFx (*clip.run) : clip.fx;
             if (fx != nullptr) co->setProperty ("fx", fxToVar (*fx));
             if (clip.melodyneState.getSize() > 0) co->setProperty ("melodyne", clip.melodyneState.toBase64Encoding());
+            if (clip.melodyneArchive.getSize() > 0) co->setProperty ("melodyneArchive", clip.melodyneArchive.toBase64Encoding());
             regions.add (var (co));
         }
 
@@ -356,6 +357,8 @@ namespace project
                     if (cv.hasProperty ("fx")) clip.fx = fxFromVar (cv.getProperty ("fx", var()));
                     if (cv.hasProperty ("melodyne"))
                         clip.melodyneState.fromBase64Encoding (cv.getProperty ("melodyne", var()).toString());
+                    if (cv.hasProperty ("melodyneArchive"))
+                        clip.melodyneArchive.fromBase64Encoding (cv.getProperty ("melodyneArchive", var()).toString());
                     clips.push_back (clip);
                 }
                 e.setClips (c, std::move (clips));

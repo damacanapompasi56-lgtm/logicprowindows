@@ -1121,8 +1121,9 @@ inline void Timeline::melodyneEdit()
         melSession->setActiveForPlayback (true);
         engine.registerMelodyne (c.id, melSession);
 
-        // the saved Melodyne state (ARA edits) is applied after the plug-in is prepared, inside begin's callback
+        // the saved Melodyne state and ARA archive (edits) are applied after the plug-in is prepared, inside begin's callback
         const juce::MemoryBlock savedState = c.melodyneState;
+        melSession->setArchive (c.melodyneArchive);
         std::weak_ptr<melodyne::Session> weakSession = melSession;
         juce::Component::SafePointer<melodyne::Panel> shown (panel);
         melodyne::Session::begin (melSession, [safe, weakSession, savedState = std::move (savedState), shown] (melodyne::Session::Mode m)
@@ -1171,7 +1172,10 @@ inline void Timeline::melodyneApply (juce::AudioBuffer<float> audio)
                 out.stretch = 1.0;
                 out.semis = 0.0f;
                 if (melSession != nullptr)
+                {
                     out.melodyneState = melSession->getState();
+                    out.melodyneArchive = melSession->getArchive();
+                }
                 c = out;
                 done = true;
                 return true;
@@ -1209,6 +1213,7 @@ inline void Timeline::closeMelodyneWindow()
         if (melSession != nullptr && melClip != 0)
         {
             engine.setClipMelodyneState (melClip, melSession->getState());
+            engine.setClipMelodyneArchive (melClip, melSession->getArchive());
             engine.saveMelodyneState (melClip);
         }
 

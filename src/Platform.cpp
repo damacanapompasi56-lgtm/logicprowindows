@@ -189,28 +189,33 @@ namespace
         CloseHandle (f);
     }
 
+    HANDLE debugHandle = INVALID_HANDLE_VALUE; // kept open: one line still goes to disk at once, without open/close each time
+
     void appendDebug (const char* text, size_t n)
     {
-        wchar_t path[1100];
-        wide (debugPath, path, 1100);
-        HANDLE f = CreateFileW (path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
-                                FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f == INVALID_HANDLE_VALUE) return;
-        LARGE_INTEGER size {};
-        if (GetFileSizeEx (f, &size) && size.QuadPart == 0)
+        if (debugHandle == INVALID_HANDLE_VALUE)
         {
-            DWORD w = 0;
-            WriteFile (f, "\xEF\xBB\xBF", 3, &w, nullptr); // UTF-8 mark: Notepad shows the Turkish letters
+            wchar_t path[1100];
+            wide (debugPath, path, 1100);
+            debugHandle = CreateFileW (path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (debugHandle == INVALID_HANDLE_VALUE) return;
+            LARGE_INTEGER size {};
+            if (GetFileSizeEx (debugHandle, &size) && size.QuadPart == 0)
+            {
+                DWORD w = 0;
+                WriteFile (debugHandle, "\xEF\xBB\xBF", 3, &w, nullptr); // UTF-8 mark: Notepad shows the Turkish letters
+            }
         }
         DWORD written = 0;
-        WriteFile (f, text, (DWORD) n, &written, nullptr);
-        FlushFileBuffers (f);
-        CloseHandle (f);
+        WriteFile (debugHandle, text, (DWORD) n, &written, nullptr);
+        FlushFileBuffers (debugHandle);
     }
 
     // past 4 MB debug.log becomes debug.old.log and a new one starts
     void rotateDebug()
     {
+        if (debugHandle != INVALID_HANDLE_VALUE) { CloseHandle (debugHandle); debugHandle = INVALID_HANDLE_VALUE; }
         wchar_t path[1100], old[1100];
         wide (debugPath, path, 1100);
         WIN32_FILE_ATTRIBUTE_DATA info {};

@@ -146,6 +146,19 @@ public:
 
     void rebuild()
     {
+        // the same tracks in the same order (a plug-in came or went, a name changed): keep the rows and headers
+        bool same = rows.size() == (int) engine.tracks.size();
+        for (int i = 0; same && i < rows.size(); ++i)
+            same = rows[i]->ch == engine.tracks[(size_t) i].get();
+        if (same)
+        {
+            for (auto* r : rows) { r->clips = engine.getClips (*r->ch); r->header->sync(); }
+            layoutRows();
+            reloadPoints();
+            repaint();
+            return;
+        }
+
         struct View { bool open; LaneKey lane; juce::String name; };
         std::map<Channel*, View> old;
         for (auto* r : rows) old.emplace (r->ch, View { r->open, r->lane, r->laneName });

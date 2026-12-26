@@ -77,7 +77,8 @@ if(APP_ARA)
     target_compile_definitions(${APP_TARGET} PRIVATE JUCE_PLUGINHOST_ARA=1)
 endif()
 target_compile_options(${APP_TARGET} PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /Zi>) # UTF-8 sources; debug info for crash.log stack traces
+    $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /Zi> # UTF-8 sources; debug info for crash.log stack traces
+    $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:/O2 /Oi /Ot /Gy>) # Release: full speed optimisation
 if(MSVC)
     # a .pdb next to the exe gives crash.log function names and line numbers
     target_link_options(${APP_TARGET} PRIVATE /DEBUG /OPT:REF /OPT:ICF)

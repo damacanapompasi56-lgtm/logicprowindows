@@ -4,6 +4,14 @@
 #include "Platform.h"
 #include <thread>
 #include <atomic>
+#include <deque>
+#include <cmath>
+#if JUCE_WINDOWS
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+#endif
 
 // --- Sesli komut (Bölüm 9) -----------------------------------------------------------------------------------------
 // offline speech recognition with Vosk (libvosk + the small Turkish model, both in voice/ next to the exe or in
@@ -19,7 +27,7 @@ namespace voice
     struct Command
     {
         enum Kind { none, recordStart, recordStop, play, stop, home, deleteLast, back, forward, backAndRecord,
-                    metroOn, metroOff, volumeDown, volumeUp, mute, undo };
+                    rerecord, metroOn, metroOff, volumeDown, volumeUp, mute, undo };
         Kind kind = none;
         double seconds = 0.0;
     };
@@ -146,13 +154,22 @@ namespace voice
             if (i == at) ++i;
         }
         const bool rec = has ({ "kayd", "kayit", "record" });
-        if (secs >= 0.0 && has ({ "geri", "ger", "back", "backward" }))
+        const bool timeUnit = has ({ "saniye", "dakika", "second", "minute" }) || exact ({ "sn" });
+        if ((secs >= 0.0 || timeUnit) && has ({ "geri", "ger", "back", "backward" }))
         {
-            c.seconds = secs;
+            c.seconds = secs >= 0.0 ? secs : 5.0;
             c.kind = rec && has ({ "basla", "bas", "start" }) && ! has ({ "basa" }) ? Command::backAndRecord : Command::back;
             return c;
         }
-        if (secs >= 0.0 && has ({ "ileri", "forward" })) { c.seconds = secs; c.kind = Command::forward; return c; }
+        if ((secs >= 0.0 || timeUnit) && has ({ "ileri", "forward" })) { c.seconds = secs >= 0.0 ? secs : 5.0; c.kind = Command::forward; return c; }
+
+        const bool again = has ({ "tekrar", "yeniden", "bastan", "again", "retake", "redo" })
+                           || (exact ({ "bir" }) && exact ({ "daha" }));
+        if (again && ! has ({ "durdur", "bitir", "stop" }) && (rec || has ({ "al", "kaydet", "cek", "take", "start", "retake", "redo" })))
+        {
+            c.kind = Command::rerecord;
+            return c;
+        }
 
         if (rec && has ({ "sil", "delete", "remove" }))      { c.kind = Command::deleteLast; return c; }
         if (rec && has ({ "durdur", "bitir", "kes", "stop" })) { c.kind = Command::recordStop; return c; }
@@ -187,6 +204,7 @@ namespace voice
             case Command::back:          return s + tr (" saniye geri");
             case Command::forward:       return s + tr (" saniye ileri");
             case Command::backAndRecord: return s + tr (" saniye geri, kayıt başlıyor");
+            case Command::rerecord:      return tr ("Son kayıt yeniden alınıyor");
             case Command::metroOn:       return tr ("Metronom açık");
             case Command::metroOff:      return tr ("Metronom kapalı");
             case Command::volumeDown:    return tr ("Ses kısıldı (−3 dB)");
@@ -205,22 +223,27 @@ namespace voice
         if (language == "en")
         {
             for (auto* w : { "record", "recording", "start", "stop", "play", "go", "to", "the", "beginning", "back",
-                             "forward", "delete", "last", "remove", "undo", "metronome", "on", "off", "volume", "up",
-                             "down", "lower", "raise", "increase", "decrease", "mute", "channel", "seconds", "second",
-                             "minutes", "minute", "zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
-                             "nine", "ten", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty",
-                             "ninety", "hundred", "half", "and", "[unk]" })
+                             "backward", "forward", "delete", "last", "remove", "undo", "metronome", "on", "off",
+                             "volume", "up", "down", "lower", "raise", "increase", "decrease", "mute", "channel",
+                             "seconds", "second", "minutes", "minute", "zero", "one", "two", "three", "four", "five",
+                             "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen",
+                             "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty",
+                             "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "half", "and", "again",
+                             "retake", "redo", "take", "it", "this", "that", "time", "more", "restart", "[unk]" })
                 list.add (w);
         }
         else
         {
-            for (auto* w : { "kaydı", "kayıt", "kaydı başlat", "kaydı durdur", "kaydı bitir", "son kaydı sil", "başlat", "başla",
-                             "durdur", "dur", "bitir", "oynat", "çal", "başa dön", "başa", "dön", "son", "sil", "saniye", "dakika",
-                             "geri", "geriye", "ileri", "ileriye", "al", "geri al", "ve", "metronom", "metronomu", "metronomu aç",
-                             "metronomu kapat", "aç", "kapat", "ses", "sesi", "sesi kıs", "sesi aç", "kıs", "azalt", "yükselt",
-                             "kanal", "kanalı", "kanalı sustur", "sustur", "sıfır", "bir", "iki", "üç", "dört", "beş", "altı",
-                             "yedi", "sekiz", "dokuz", "on", "yirmi", "otuz", "kırk", "elli", "altmış", "yetmiş", "seksen",
-                             "doksan", "yüz", "buçuk", "[unk]" })
+            for (auto* w : { "kaydı", "kayıt", "kaydet", "kaydı başlat", "kaydı durdur", "kaydı bitir", "son kaydı sil",
+                             "kaydı tekrar al", "kaydı bir daha al", "kaydı yeniden kaydet", "kaydı baştan al",
+                             "tekrar kaydet", "yeniden kaydet", "tekrar al", "bir daha", "tekrar", "yeniden", "baştan",
+                             "daha", "alalım", "al", "çek", "başlat", "başla", "durdur", "dur", "bitir", "oynat", "çal",
+                             "başa dön", "başa", "dön", "son", "sil", "saniye", "dakika", "geri", "geriye", "geriye al",
+                             "geri al", "ileri", "ileriye", "ve", "metronom", "metronomu", "metronomu aç", "metronomu kapat",
+                             "aç", "kapat", "ses", "sesi", "sesi kıs", "sesi aç", "kıs", "azalt", "yükselt", "kanal", "kanalı",
+                             "kanalı sustur", "sustur", "sıfır", "bir", "iki", "üç", "dört", "beş", "altı", "yedi", "sekiz",
+                             "dokuz", "on", "yirmi", "otuz", "kırk", "elli", "altmış", "yetmiş", "seksen", "doksan", "yüz",
+                             "buçuk", "[unk]" })
                 list.add (juce::String::fromUTF8 (w));
         }
         juce::Array<juce::var> arr;
@@ -248,6 +271,15 @@ namespace voice
         check ("maşallah son kaydı sil", Command::deleteLast);
         check ("maşallah 15 saniye geri al", Command::back, 15.0);
         check ("maşallah on beş saniye geri al", Command::back, 15.0);
+        check ("maşallah beş saniye geriye al", Command::back, 5.0);
+        check ("maşallah beş saniye geri al", Command::back, 5.0);
+        check ("maşallah yirmi beş saniye geri al", Command::back, 25.0);
+        check ("maşallah saniye geri al", Command::back, 5.0);
+        check ("maşallah kaydı bir daha alalım", Command::rerecord);
+        check ("maşallah tekrar alalım", Command::rerecord);
+        check ("maşallah yeniden kaydet", Command::rerecord);
+        check ("maşallah kaydı tekrar al", Command::rerecord);
+        check ("maşallah kaydı baştan al", Command::rerecord);
         check ("maşallah yirmi saniye ileri al", Command::forward, 20.0);
         check ("maşallah iki buçuk saniye geri", Command::back, 2.5);
         check ("maşallah bir dakika geri al", Command::back, 60.0);
@@ -266,6 +298,11 @@ namespace voice
         check ("masallah go to the beginning", Command::home);
         check ("masallah delete last recording", Command::deleteLast);
         check ("masallah ten seconds back", Command::back, 10.0);
+        check ("masallah five seconds back", Command::back, 5.0);
+        check ("masallah twenty five seconds back", Command::back, 25.0);
+        check ("masallah record again", Command::rerecord);
+        check ("masallah retake", Command::rerecord);
+        check ("masallah take it again", Command::rerecord);
         check ("masallah twenty seconds forward", Command::forward, 20.0);
         check ("masallah ten seconds back and start recording", Command::backAndRecord, 10.0);
         check ("masallah metronome off", Command::metroOff);
@@ -325,7 +362,12 @@ public:
     std::function<void()> onStateChange;
 
     explicit VoiceControl (Prefs& p) : prefs (p) {}
-    ~VoiceControl() override { stop(); }
+    ~VoiceControl() override
+    {
+        stop();
+        if (cachedModel != nullptr && vosk.modelFree != nullptr) vosk.modelFree (cachedModel);
+        cachedModel = nullptr;
+    }
 
     State state() const { return current; }
     juce::String lastHeard() const { const juce::ScopedLock sl (textLock); return heardText; }
@@ -365,14 +407,18 @@ public:
 
     void start()
     {
-        stop();
         voice::customFolder() = prefs.voiceFolder();
         voice::languagePref() = prefs.voiceLanguage();
-        crash::step (crash::u8 ("Sesli komut başlatılıyor: ") + voice::describe());
         if (! vosk.lib && ! loadLibrary()) { setState (State::noLibrary); return; }
         const auto model = voice::findModel();
         if (! model.isDirectory()) { problem = tr ("Ses modeli bulunamadı"); setState (State::noModel); return; }
         const auto language = voice::activeLanguage();
+        const auto key = model.getFullPathName() + "|" + language + "|" + prefs.voiceWake() + "|" + prefs.voiceMic()
+                       + "|" + juce::String ((int) prefs.voicePushToTalk());
+        if (running() && key == startedKey) return;
+        stop();
+        startedKey = key;
+        crash::step (crash::u8 ("Sesli komut başlatılıyor: ") + voice::describe());
 
         devices = std::make_unique<juce::AudioDeviceManager>();
        #if JUCE_WINDOWS
@@ -409,6 +455,7 @@ public:
         quit = true;
         if (worker.joinable()) worker.join();
         devices.reset();
+        startedKey.clear();
         if (current != State::off) setState (State::off);
     }
 
@@ -461,6 +508,7 @@ private:
         const double ratio = inRate / 16000.0;
         const int want = juce::jmin ((int) out16.size(), (int) ((double) n / ratio));
         if (want <= 0) return;
+        if (fifo.getFreeSpace() < want) return;
         resampler.process (ratio, mono.data(), out16.data(), want, n, 0);
         int s1, n1, s2, n2;
         fifo.prepareToWrite (want, s1, n1, s2, n2);
@@ -473,23 +521,41 @@ private:
     void run (juce::File modelDir, juce::String language)
     {
         crash::setThreadRole ("sesli komut");
+       #if JUCE_WINDOWS
+        SetThreadPriority (GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+       #endif
         vosk.logLevel (-1);
-        void* model = vosk.modelNew (modelDir.getFullPathName().toRawUTF8());
+        if (cachedModel == nullptr || cachedModelPath != modelDir.getFullPathName())
+        {
+            if (cachedModel != nullptr && vosk.modelFree != nullptr) vosk.modelFree (cachedModel);
+            cachedModel = nullptr;
+            cachedModelPath = modelDir.getFullPathName();
+            cachedModel = vosk.modelNew (cachedModelPath.toRawUTF8());
+        }
+        void* model = cachedModel;
         if (model == nullptr) { problem = tr ("model açılamadı") + crash::u8 (" (") + modelDir.getFullPathName() + ")"; setState (State::noModel); return; }
         void* rec = vosk.recNewGrm (model, 16000.0f, voice::grammar (wakeWord, language).toRawUTF8());
-        if (rec == nullptr) { vosk.modelFree (model); setState (State::noModel); return; }
+        if (rec == nullptr) { setState (State::noModel); return; }
         setState (State::listening);
 
         std::vector<float> chunk (3200);
         bool woke = false;
+        juce::String lastPartial;
         auto armedUntil = juce::Time::getMillisecondCounter();
         auto handle = [&] (const char* json, bool final)
         {
             const auto text = juce::JSON::parse (juce::String::fromUTF8 (json)).getProperty (final ? "text" : "partial", {}).toString().trim();
+            if (! final)
+            {
+                if (text == lastPartial) return;
+                lastPartial = text;
+            }
+            else
+                lastPartial.clear();
             if (text.isEmpty()) return;
             {
                 const juce::ScopedLock sl (textLock);
-                heardText = text;
+                if (heardText != text) heardText = text;
             }
             juce::String rest;
             const bool wake = voice::afterWake (text, wakeWord, rest);
@@ -509,11 +575,23 @@ private:
             const auto cmd = voice::parse (sentence);
             if (cmd.kind == voice::Command::none)
             {
-                if (wake && voice::words (rest).isEmpty()) armedUntil = now + 4000; // "Maşallah" … (pause) … "oynat"
+                if (wake && voice::words (rest).isEmpty()) armedUntil = now + 4000; // "Maşallah" ... (pause) ... "oynat"
                 return;
             }
             armedUntil = now;
             post ([this, cmd, text] { if (onCommand) onCommand (cmd, text); });
+        };
+
+        double noiseFloor = 60.0;
+        bool gateOpen = false;
+        int hangover = 0;
+        const int hangoverChunks = 8;
+        std::deque<std::vector<float>> preBuffer;
+        auto feed = [&] (const float* data, int n)
+        {
+            if (n <= 0) return;
+            if (vosk.acceptF (rec, data, n) != 0) handle (vosk.result (rec), true);
+            else handle (vosk.partial (rec), false);
         };
 
         while (! quit)
@@ -525,15 +603,47 @@ private:
             for (int i = 0; i < n1; ++i) chunk[(size_t) i] = ring[(size_t) (s1 + i)] * 32767.0f;
             for (int i = 0; i < n2; ++i) chunk[(size_t) (n1 + i)] = ring[(size_t) (s2 + i)] * 32767.0f;
             fifo.finishedRead (n1 + n2);
-            if (n1 + n2 > 0)
+            const int got = n1 + n2;
+            if (got > 0)
             {
-                if (vosk.acceptF (rec, chunk.data(), n1 + n2) != 0) handle (vosk.result (rec), true);
-                else handle (vosk.partial (rec), false);
+                double sum = 0.0;
+                for (int i = 0; i < got; ++i) sum += (double) chunk[(size_t) i] * (double) chunk[(size_t) i];
+                const double rms = std::sqrt (sum / (double) got);
+                const double threshold = juce::jlimit (80.0, 600.0, noiseFloor * 2.0 + 30.0);
+                const bool loud = rms >= threshold || (pttMode && talking.load());
+                if (! loud) noiseFloor = juce::jmax (10.0, noiseFloor * 0.98 + rms * 0.02);
+                if (! gateOpen)
+                {
+                    if (loud)
+                    {
+                        gateOpen = true;
+                        hangover = hangoverChunks;
+                        for (auto& p : preBuffer) feed (p.data(), (int) p.size());
+                        preBuffer.clear();
+                        feed (chunk.data(), got);
+                    }
+                    else
+                    {
+                        preBuffer.emplace_back (chunk.begin(), chunk.begin() + got);
+                        if (preBuffer.size() > 5) preBuffer.pop_front();
+                    }
+                }
+                else
+                {
+                    feed (chunk.data(), got);
+                    if (loud) hangover = hangoverChunks;
+                    else if (--hangover <= 0)
+                    {
+                        gateOpen = false;
+                        preBuffer.clear();
+                        handle (vosk.finalResult (rec), true);
+                        vosk.reset (rec);
+                    }
+                }
             }
-            if (flushWanted.exchange (false)) { handle (vosk.finalResult (rec), true); vosk.reset (rec); }
+            if (flushWanted.exchange (false)) { handle (vosk.finalResult (rec), true); vosk.reset (rec); gateOpen = false; hangover = 0; preBuffer.clear(); }
         }
         vosk.recFree (rec);
-        vosk.modelFree (model);
     }
 
     void post (std::function<void()> f)
@@ -544,6 +654,9 @@ private:
 
     Prefs& prefs;
     voice::Vosk vosk;
+    void* cachedModel = nullptr;
+    juce::String cachedModelPath;
+    juce::String startedKey;
     std::unique_ptr<juce::AudioDeviceManager> devices;
     std::thread worker;
     std::atomic<bool> quit { false }, talking { false }, flushWanted { false }, pttMode { false };

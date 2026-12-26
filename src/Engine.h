@@ -728,8 +728,22 @@ public:
     {
         auto it = melodyneSessions.find (clipId);
         if (it == melodyneSessions.end() || ! it->second->isReady()) return;
+        const auto state = it->second->getState();
+        const auto archive = it->second->getArchive();
         const juce::ScopedLock sl (lock);
-        melodyneSavedStates[clipId] = it->second->getState();
+        melodyneSavedStates[clipId] = state;
+        for (auto& c : tracks)
+            for (auto& clip : c->clips)
+                if (clip.id == clipId) { clip.melodyneState = state; clip.melodyneArchive = archive; break; }
+    }
+
+    // persist the ARA archive on the clip so it is saved with the project; called from the message thread
+    void setClipMelodyneArchive (int clipId, const juce::MemoryBlock& archive)
+    {
+        const juce::ScopedLock sl (lock);
+        for (auto& c : tracks)
+            for (auto& clip : c->clips)
+                if (clip.id == clipId) { clip.melodyneArchive = archive; break; }
     }
 
     // restore a previously saved Melodyne state into a session; called from the message thread
@@ -1424,6 +1438,14 @@ public:
 
         updateLatency();
 
+        if (! playing)
+        {
+            const juce::ScopedTryLock sl (lock);
+            if (sl.isLocked())
+                for (auto& [id, s] : melodyneSessions)
+                    if (s != nullptr) s->setTransport (playSamples, false);
+        }
+
         for (auto* c : order)
         {
             automate (*c, s0);
@@ -1530,7 +1552,7 @@ public:
 
         // never sleeps on the lock: a short spin, then one silent block
         juce::ScopedTryLock sl (lock);
-        for (int t = 0; ! sl.isLocked() && t < 2000; ++t)
+        for (int t = 0; ! sl.isLocked() && t < 8; ++t)
         {
             juce::Thread::yield();
             sl.retryLock();
@@ -1723,13 +1745,24 @@ private:
         temp.copyFrom (1, 0, fx, p.getTotalNumOutputChannels() > 1 ? 1 : 0, 0, n);
     }
 
+    // the Melodyne session of a region, if one is open (audio thread: never blocks)
+    std::shared_ptr<melodyne::Session> melodyneSession (int clipId)
+    {
+        const juce::ScopedTryLock sl (lock);
+        if (! sl.isLocked()) return nullptr;
+        const auto it = melodyneSessions.find (clipId);
+        return it != melodyneSessions.end() ? it->second : nullptr;
+    }
+
     // overlapping regions add; fades and crossfades are applied by mixClip
     void playClips (const Channel& c, int n, juce::int64 s0)
     {
         for (auto& clip : c.clips)
         {
-            if (clip.run == nullptr || ! clip.run->chain[0].active()) mixClip (clip, temp.getArrayOfWritePointers(), n, s0, sampleRate);
-            else playPre (clip, n, s0); // through its own Pre-Strip chain first, then into the channel
+            const bool pre = clip.run != nullptr && clip.run->chain[0].active();
+            const bool mel = melodyneSession (clip.id) != nullptr;
+            if (! pre && ! mel) mixClip (clip, temp.getArrayOfWritePointers(), n, s0, sampleRate);
+            else playPre (clip, n, s0); // through Melodyne and/or its own Pre-Strip chain first, then into the channel
         }
     }
 
@@ -1805,49 +1838,63 @@ private:
     }
 
     // Pre-Strip: the region alone goes through chain 0 and is added to the channel before the inserts. the audio is read
-    // `lat` samples ahead, so what comes out of the chain lands exactly where the region is
+    // `lat` samples ahead, so what comes out of the chain lands exactly where the region is. a region with a Melodyne
+    // ARA session also goes through Melodyne here, even without an Event FX chain, so edits are heard in playback/export
     void playPre (const Clip& clip, int n, juce::int64 s0)
     {
         if (clip.mute) return;
-        auto& r = clip.run->chain[0];
-        const bool off = r.off;
-        const int lat = r.latency();
+        auto* chain = clip.run != nullptr && clip.run->chain[0].active() ? &clip.run->chain[0] : nullptr;
+        const bool off = chain != nullptr && chain->off;
+        const int lat = chain != nullptr ? chain->latency() : 0;
         const auto startS = (juce::int64) std::floor (clip.start * sampleRate) - lat,
                    endS = (juce::int64) std::ceil (clip.end() * sampleRate) - lat;
-        const bool fresh = r.expect != s0;
-        if (! eventStep (r, s0, n, startS, endS) || r.buf.getNumSamples() < n) return;
 
-        if (fresh) // fill the plug-ins' latency first, or a region at the playhead would lose its start
-            for (int done = 0; done < lat; done += n)
-            {
-                const int k = juce::jmin (n, lat - done);
-                r.buf.clear();
-                mixClip (clip, r.buf.getArrayOfWritePointers(), k, s0 + done, sampleRate);
-                processChain (r.slots, r.buf, k, off || bypassAll);
-            }
+        auto melSession = melodyneSession (clip.id);
+        const bool useMel = melSession != nullptr && melSession->isActiveForPlayback();
+        if (chain == nullptr && ! useMel) { mixClip (clip, temp.getArrayOfWritePointers(), n, s0, sampleRate); return; }
 
-        r.buf.clear();
-        mixClip (clip, r.buf.getArrayOfWritePointers(), n, s0 + lat, sampleRate);
+        juce::AudioBuffer<float>* buf = nullptr;
+        if (chain != nullptr)
+        {
+            const bool fresh = chain->expect != s0;
+            if (! eventStep (*chain, s0, n, startS, endS) || chain->buf.getNumSamples() < n) return;
+
+            if (fresh) // fill the plug-ins' latency first, or a region at the playhead would lose its start
+                for (int done = 0; done < lat; done += n)
+                {
+                    const int k = juce::jmin (n, lat - done);
+                    chain->buf.clear();
+                    mixClip (clip, chain->buf.getArrayOfWritePointers(), k, s0 + done, sampleRate);
+                    processChain (chain->slots, chain->buf, k, off || bypassAll);
+                }
+            buf = &chain->buf;
+        }
+        else
+        {
+            if (s0 + n <= startS || s0 >= endS) return; // Melodyne only: nothing to render outside the region
+            buf = &dryBuf;
+            if (buf->getNumSamples() < n) return;
+        }
+
+        buf->clear();
+        mixClip (clip, buf->getArrayOfWritePointers(), n, s0 + lat, sampleRate);
 
         // Melodyne ARA: the region's dry audio goes through Melodyne in real time,
-        // so edits (pitch, timing, vibrato…) are heard immediately during playback.
+        // so edits (pitch, timing, vibrato...) are heard immediately during playback.
         // no separate "aktar" or "uygula" step is needed.
-        std::shared_ptr<melodyne::Session> melSession;
+        if (useMel)
         {
-            const juce::ScopedLock sl (lock);
-            auto it = melodyneSessions.find (clip.id);
-            if (it != melodyneSessions.end()) melSession = it->second;
-        }
-        if (melSession != nullptr && melSession->isActiveForPlayback())
-        {
-            melSession->setPlayheadPosition (s0 + lat);
+            melSession->setPlayheadPosition (s0 + lat, true);
             juce::MidiBuffer emptyMidi;
-            melSession->processBlock (r.buf, emptyMidi);
+            melSession->processBlock (*buf, emptyMidi);
         }
 
-        processChain (r.slots, r.buf, n, off || bypassAll);
-        for (int ch = 0; ch < 2; ++ch) temp.addFrom (ch, 0, r.buf, ch, 0, n);
-        eventDone (r, r.buf, s0, n, endS);
+        if (chain != nullptr)
+        {
+            processChain (chain->slots, *buf, n, off || bypassAll);
+            eventDone (*chain, *buf, s0, n, endS);
+        }
+        for (int ch = 0; ch < 2; ++ch) temp.addFrom (ch, 0, *buf, ch, 0, n);
     }
 
     // Post-Strip: while the region lasts, the channel's signal after inserts and fader goes through chain 1; outside it

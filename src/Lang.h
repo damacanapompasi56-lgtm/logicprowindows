@@ -330,6 +330,7 @@ namespace lang
             { "Sil", "Delete" },
             { "Silinecek kayıt yok", "No recording to delete" },
             { "Son kayıt silindi", "Last recording deleted" },
+            { "Son kayıt yeniden alınıyor", "Re-recording the last take" },
             { "Son projeler", "Recent projects" },
             { "Sonrakileri seç", "Select the following" },
             { "Sonrası (post)", "Post" },

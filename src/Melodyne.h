@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <atomic>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -92,7 +93,7 @@ namespace melodyne
                 doc = std::unique_ptr<AraDoc> (new AraDoc (audio, rate, start, bpm, name, std::move (bridge)));
                 doc->controller = juce::ARAHostDocumentController::create (std::move (factory), "Masallah Studio",
                                                                            std::make_unique<Access>(),
-                                                                           std::make_unique<Archive>(),
+                                                                           std::make_unique<Archive> (*doc),
                                                                            std::make_unique<Content> (*doc),
                                                                            std::make_unique<Updates> (doc->bridge),
                                                                            std::make_unique<Playback> (doc->bridge));
@@ -115,6 +116,54 @@ namespace melodyne
             });
             if (! ok) return nullptr;
             return doc;
+        }
+
+        // store the ARA document archive (edits) for the project; message thread
+        juce::MemoryBlock storeArchive()
+        {
+            juce::MemoryBlock out;
+            if (controller == nullptr) return out;
+            crash::guarded (crash::u8 ("Melodyne ARA arşivi kaydediliyor: ") + name, [&]
+            {
+                {
+                    const std::lock_guard<std::mutex> l (archiveMutex);
+                    archive.reset();
+                }
+                ARA::ARAStoreObjectsFilter filter {};
+                filter.structSize = sizeof (filter);
+                filter.documentData = ARA::kARATrue;
+                filter.audioSourceRefsCount = 0;
+                filter.audioSourceRefs = nullptr;
+                filter.audioModificationRefsCount = 0;
+                filter.audioModificationRefs = nullptr;
+                if (! controller->getDocumentController().storeObjectsToArchive (reinterpret_cast<ARA::ARAArchiveWriterHostRef> (this), &filter)) return;
+                const std::lock_guard<std::mutex> l (archiveMutex);
+                out = archive;
+            });
+            return out;
+        }
+
+        // restore a saved ARA archive into the freshly built document; message thread
+        void restoreArchive (const juce::MemoryBlock& data)
+        {
+            if (controller == nullptr || data.getSize() == 0) return;
+            crash::guarded (crash::u8 ("Melodyne ARA arşivi yükleniyor: ") + name, [&]
+            {
+                {
+                    const std::lock_guard<std::mutex> l (archiveMutex);
+                    archive = data;
+                }
+                ARA::ARARestoreObjectsFilter filter {};
+                filter.structSize = sizeof (filter);
+                filter.documentData = ARA::kARATrue;
+                filter.audioSourceIDsCount = 0;
+                filter.audioSourceArchiveIDs = nullptr;
+                filter.audioSourceCurrentIDs = nullptr;
+                filter.audioModificationIDsCount = 0;
+                filter.audioModificationArchiveIDs = nullptr;
+                filter.audioModificationCurrentIDs = nullptr;
+                controller->getDocumentController().restoreObjectsFromArchive (reinterpret_cast<ARA::ARAArchiveReaderHostRef> (this), &filter);
+            });
         }
 
         ~AraDoc()
@@ -248,15 +297,34 @@ namespace melodyne
             }
         };
 
-        // the edit is printed into the project, the document is never stored: archiving only has to answer
+        // the ARA archive (Melodyne's edits) is kept in memory: saved with the project and restored on load
         struct Archive final : ARA::Host::ArchivingControllerInterface
         {
-            ARA::ARASize getArchiveSize (ARA::ARAArchiveReaderHostRef) noexcept override { return 0; }
-            bool readBytesFromArchive (ARA::ARAArchiveReaderHostRef, ARA::ARASize, ARA::ARASize, ARA::ARAByte*) noexcept override { return false; }
-            bool writeBytesToArchive (ARA::ARAArchiveWriterHostRef, ARA::ARASize, ARA::ARASize, const ARA::ARAByte*) noexcept override { return false; }
+            explicit Archive (AraDoc& d) : doc (d) {}
+            AraDoc& doc;
+            ARA::ARASize getArchiveSize (ARA::ARAArchiveReaderHostRef) noexcept override
+            {
+                const std::lock_guard<std::mutex> l (doc.archiveMutex);
+                return (ARA::ARASize) doc.archive.getSize();
+            }
+            bool readBytesFromArchive (ARA::ARAArchiveReaderHostRef, ARA::ARASize pos, ARA::ARASize len, ARA::ARAByte* buf) noexcept override
+            {
+                const std::lock_guard<std::mutex> l (doc.archiveMutex);
+                if (pos > doc.archive.getSize() || len > doc.archive.getSize() - pos) return false;
+                if (len > 0) std::memcpy (buf, static_cast<const char*> (doc.archive.getData()) + pos, (size_t) len);
+                return true;
+            }
+            bool writeBytesToArchive (ARA::ARAArchiveWriterHostRef, ARA::ARASize pos, ARA::ARASize len, const ARA::ARAByte* buf) noexcept override
+            {
+                const std::lock_guard<std::mutex> l (doc.archiveMutex);
+                const size_t need = (size_t) pos + (size_t) len;
+                if (need > doc.archive.getSize()) doc.archive.setSize (need, true);
+                if (len > 0) std::memcpy (static_cast<char*> (doc.archive.getData()) + pos, buf, (size_t) len);
+                return true;
+            }
             void notifyDocumentArchivingProgress (float) noexcept override {}
             void notifyDocumentUnarchivingProgress (float) noexcept override {}
-            ARA::ARAPersistentID getDocumentArchiveID (ARA::ARAArchiveReaderHostRef) noexcept override { return nullptr; }
+            ARA::ARAPersistentID getDocumentArchiveID (ARA::ARAArchiveReaderHostRef) noexcept override { return doc.id.toRawUTF8(); }
         };
 
         // the project tempo (one constant tempo, 4/4), so Melodyne's grid matches the program's
@@ -348,6 +416,8 @@ namespace melodyne
         std::unique_ptr<juce::ARAHostModel::PlaybackRendererInterface> playback;
         std::unique_ptr<juce::ARAHostModel::EditorRendererInterface> editor;
         std::unique_ptr<Model> model;
+        juce::MemoryBlock archive;
+        std::mutex archiveMutex;
     };
    #endif
 
@@ -377,7 +447,9 @@ namespace melodyne
             if (plugin == nullptr || ! activeForPlayback.load() || ! isReady()) return;
             try
             {
-                const juce::ScopedLock sl (plugin->getCallbackLock());
+                const juce::ScopedTryLock sl (plugin->getCallbackLock());
+                if (! sl.isLocked() || plugin->isSuspended()) return;
+                head.playing = true;
                 plugin->processBlock (buffer, midi);
             }
             catch (const std::exception& e)
@@ -436,10 +508,33 @@ namespace melodyne
         void setActiveForPlayback (bool active) { activeForPlayback.store (active); }
         bool isActiveForPlayback() const { return activeForPlayback.load(); }
 
-        // update the playhead position seen by the plug-in (audio thread)
-        void setPlayheadPosition (juce::int64 samples)
+        // update the playhead position and transport state seen by the plug-in (audio thread)
+        void setPlayheadPosition (juce::int64 samples, bool isPlaying = true)
         {
             head.samples = samples;
+            head.playing = isPlaying;
+        }
+
+        void setTransport (juce::int64 samples, bool isPlaying)
+        {
+            head.samples = samples;
+            head.playing = isPlaying;
+        }
+
+        // the ARA archive (edits) for project persistence; message thread
+        juce::MemoryBlock getArchive()
+        {
+           #if MS_ARA
+            if (ara != nullptr) return ara->storeArchive();
+           #endif
+            return {};
+        }
+
+        void setArchive (const juce::MemoryBlock& data)
+        {
+           #if MS_ARA
+            pendingArchive = data;
+           #endif
         }
 
         ~Session()
@@ -468,6 +563,8 @@ namespace melodyne
                     {
                         self->ara = AraDoc::create (std::move (factory), *self->plugin, self->audio, self->rate, self->start,
                                                     self->head.bpm, self->name, self->bridge);
+                        if (self->ara != nullptr && self->pendingArchive.getSize() > 0)
+                            self->ara->restoreArchive (self->pendingArchive);
                         return self->ara != nullptr;
                     });
                     if (! ok)
@@ -518,6 +615,7 @@ namespace melodyne
        #if MS_ARA
         std::shared_ptr<AraDoc::Bridge> bridge = std::make_shared<AraDoc::Bridge>();
         std::unique_ptr<AraDoc> ara;
+        juce::MemoryBlock pendingArchive;
        #endif
 
     private:
