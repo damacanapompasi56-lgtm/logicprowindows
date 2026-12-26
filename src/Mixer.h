@@ -2546,7 +2546,7 @@ private:
              + "|" + prefs.voiceLanguage();
     }
     juce::String shownVoice { voiceConfig() };
-    StartPage startPage { recent, devices };
+    class StartPage startPage { recent, devices }; // "class": windows.h also has a GDI function named StartPage
     std::unique_ptr<SettingsWindow> settingsWindow;
     juce::TooltipWindow tooltips { this };
     juce::File projectFile;
